@@ -1,0 +1,80 @@
+// How the right-click menus look. Slint builds them itself from its style's `menu.slint`; build.rs puts this folder
+// first, so it finds this one. (The two menu bar parts have to be here, but the app has no menu bar.)
+
+import { Theme } from "../theme.slint";
+
+export component MenuFrame inherits Rectangle {
+    background: Theme.card;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: #00000038;
+    clip: true;
+    min-width: max(208px, layout.min-width);
+    layout := VerticalLayout {
+        padding: 7px;
+        @children
+    }
+}
+
+export component MenuItem inherits Rectangle {
+    in property <MenuEntry> entry;
+    in property <bool> is-current;
+    callback set-current();
+    callback clear-current();
+    callback activate(entry: MenuEntry, y: length);
+    // the click that opened the menu mustn't also pick what's under it
+    property <duration> opened;
+    property <bool> pressed-here;
+    property <bool> danger: entry.title == "Delete" || entry.title == "Delete…";
+    property <color> ink: root.danger ? Theme.red : Theme.text;
+    init => { root.opened = animation-tick(); }
+
+    height: entry.is-separator ? 11px : 36px;
+    border-radius: 9px;
+    background: root.is-current && entry.enabled && !entry.is-separator ? (root.danger ? Theme.danger-bg : Theme.hover) : transparent;
+
+    if entry.is-separator: Rectangle { x: 11px; width: parent.width - 22px; height: 1px; background: Theme.border; }
+    ta := TouchArea {
+        visible: !entry.is-separator;
+        enabled: entry.enabled;
+        HorizontalLayout {
+            opacity: entry.enabled ? 1 : 0.4;
+            padding-left: 11px;
+            padding-right: 16px;
+            spacing: 11px;
+            if entry.icon.width > 0: VerticalLayout {
+                alignment: center;
+                Image { source: entry.icon; width: 17px; height: 17px; colorize: root.danger ? Theme.red : Theme.muted; }
+            }
+            Text { text: entry.title; color: root.ink; font-family: Theme.font; font-size: 13.5px; vertical-alignment: center; horizontal-stretch: 1; }
+            if entry.checked: Text { text: "✓"; color: Theme.blue; font-size: 13px; vertical-alignment: center; }
+            if entry.has-sub-menu: Text { text: "›"; color: Theme.faint; font-size: 16px; vertical-alignment: center; }
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.move && !root.is-current {
+                root.set-current();
+            } else if e.kind == PointerEventKind.down && entry.has-sub-menu && entry.enabled {
+                root.activate(entry, self.absolute-position.y);
+            } else if e.kind == PointerEventKind.down {
+                root.pressed-here = true;
+            } else if e.kind == PointerEventKind.up && (root.pressed-here || animation-tick() - root.opened > 300ms)
+                && self.mouse-y > 0 && self.mouse-y < self.height && self.mouse-x > 0 && self.mouse-x < self.width && entry.enabled {
+                root.activate(entry, self.absolute-position.y);
+            }
+        }
+        changed has-hover => { if !self.has-hover && root.is-current { root.clear-current(); } }
+    }
+}
+
+export component MenuBarItem {
+    in property <MenuEntry> entry;
+    callback clicked;
+    callback hovered;
+}
+
+export component MenuBar inherits Rectangle {
+    @children
+}

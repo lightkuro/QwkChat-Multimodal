@@ -1,0 +1,60 @@
+// The colours and fonts of the window and its menus. Rust fills them in (src/look.rs).
+
+// A theme's own colours, in light or dark (`THEMES` in src/look.rs).
+export struct Palette {
+    bg: color,
+    card: color,
+    card2: color,
+    code: color,
+    tip: color,
+    accent: color,
+    accent2: color,
+    hot: color,
+    hot2: color,
+    // the accent for text and icons
+    ink: color,
+}
+
+export global Theme {
+    in property <bool> dark: true;
+    in property <Palette> p: { bg: #202020, card: #2b2b2b, card2: #333333, code: #161616, tip: #3a3a3a, accent: #3d5afe, accent2: #2f45e8, hot: #5571ff, hot2: #3f56f0, ink: #8ea2ff };
+    in property <string> font: "Segoe UI Variable Text";
+    in property <string> mono: "Consolas";
+    // letters take more room than usual
+    out property <bool> wide-font: font == "Paper Mono" || font == "Cascadia Mono" || font == "Verdana";
+    // a temporary chat's window: tinted all over
+    in property <bool> temporary;
+    out property <color> bg: !temporary ? p.bg : p.bg.mix(p.accent, dark ? 0.92 : 0.925);
+    out property <color> card: !temporary || !dark ? p.card : p.card.mix(p.accent, 0.93);
+    out property <color> card2: !temporary ? p.card2 : p.card2.mix(p.accent, 0.93);
+    // the chat list
+    out property <color> side: temporary ? (dark ? bg.darker(0.22) : bg.darker(0.045)) : (dark ? p.bg.mix(#000000, 0.86) : p.card2);
+    out property <color> border: dark ? #ffffff12 : #3a305012;
+    // around what has the keyboard, or is chosen
+    out property <color> focus: accent.with-alpha(dark ? 0.42 : 0.30);
+    out property <color> text: dark ? #f4f2f5 : #26232d;
+    out property <color> shade: #2c2148;
+    out property <color> muted: dark ? #f4f2f5a6 : #26232db0;
+    out property <color> faint: dark ? #f4f2f570 : #26232d80;
+    out property <color> hover: dark ? #ffffff10 : #3a30500d;
+    out property <color> press: dark ? #ffffff08 : #00000014;
+    out property <color> accent: p.accent;
+    out property <color> accent2: p.accent2;
+    out property <color> accent-hot: p.hot;
+    out property <color> accent-hot2: p.hot2;
+    out property <color> green: dark ? #2ecc8f : #0e9f6e;
+    out property <color> amber: dark ? #f5b13d : #c27c0e;
+    out property <color> red: dark ? #ff6b6b : #d64545;
+    out property <color> grey: dark ? #9aa0ae : #6b7280;
+    out property <color> blue: p.ink;
+    out property <color> track: dark ? #ffffff1c : #3a305018;
+    out property <color> tip: p.tip;
+    out property <color> danger-bg: dark ? #ff6b6b24 : #d645451a;
+    out property <color> danger-hover: dark ? #ff6b6b38 : #d6454529;
+    // chat
+    out property <color> user-bg: accent.with-alpha(dark ? 0.28 : 0.12);
+    out property <color> code-bg: !temporary ? p.code : p.code.mix(p.accent, dark ? 0.94 : 0.95);
+    out property <color> badge-bg: blue.with-alpha(dark ? 0.14 : 0.09);
+    out property <color> warn-bg: dark ? #f5b13d1f : #c27c0e17;
+    out property <color> selection: accent.with-alpha(dark ? 0.6 : 0.33);
+}

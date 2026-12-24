@@ -1,0 +1,71 @@
+[package]
+name = "qwk-chat"
+version = "0.1.0"
+edition = "2024"
+description = "QwkChat: a private chat window for the models running on this PC"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "QwkChat"
+path = "src/main.rs"
+
+[dependencies]
+# Slint's own internals, pinned to the exact version slint 1.19.1 uses: the platform wrapper in
+# src/platform.rs forwards every call to the winit backend and only swaps the clipboard for a private one.
+i-slint-backend-winit = { version = "=1.19.1", default-features = false }
+i-slint-core = { version = "=1.19.1", default-features = false }
+png = { version = "0.18.1", optional = true }
+# the same markdown parser Slint compiles in (no extra code); used to split replies into blocks
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# pictures: decode what you attach, shrink big ones, re-encode as JPEG/PNG for the model
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.22"
+# saved chats: XChaCha20-Poly1305 per file; the key wrapped by Windows (DPAPI) and/or a passphrase (Argon2id)
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+argon2 = "0.5"
+# code plugins: a fingerprint of a plugin's folder (already built in for argon2), so a changed plugin is off until approved again
+blake2 = "0.10"
+getrandom = "0.3"
+# remote access on the home network over https: TLS, and the certificate this app makes for itself
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# formulas in replies: laid out for the window (with KaTeX's fonts built in), and as MathML for the page
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+pulldown-latex = "0.8"
+serde_json = "1.0.157"
+slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "raw-window-handle-06", "compat-1-2", "unstable-winit-030"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Time"] }
+# Windows' own decoder, for recordings that aren't WAV files (the same crate Slint uses, so no extra download)
+windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+zeroize = "1.8"
+
+[build-dependencies]
+slint-build = "1.19.1"
+winresource = "0.1.34"
+
+[features]
+default = ["video"]
+# the video extension (src/video.rs): stills out of a video, with Windows' own decoder
+video = []
+# `cargo run --features snapshot -- --snapshot dir` renders the window's states to PNGs (no window, no server)
+snapshot = ["dep:png"]
+trace = []
+# The three below are extras of the author's own. Their code is in private/, which isn't in the repository, so they
+# only build where that folder is. A normal build (`cargo build --release`) uses none of them and needs nothing else.
+# private/theater.rs
+theater = []
+# private/image_apps.rs
+image-apps = []
+# private/clips.rs
+link-clips = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# (a panic still ends the app at once, see `guarded` in main.rs; only the formula code may be caught)
+panic = "unwind"
+strip = true
