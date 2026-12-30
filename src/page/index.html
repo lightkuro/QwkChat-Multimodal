@@ -10,7 +10,7 @@
 <div id="app" hidden>
 <header>
 <button id="menu" class="icon" aria-label="Menu"></button>
-<h1 id="title">QwkChat</h1>
+<button id="who" aria-label="Model and agent"></button>
 <button id="ring" class="icon" aria-label="Context"></button>
 <button id="new" class="icon" aria-label="New chat"></button>
 </header>
@@ -18,21 +18,26 @@
 <button id="down" class="icon" aria-label="To the newest message" hidden></button>
 <footer>
 <div id="note" role="status" hidden><span></span><button aria-label="Close">×</button></div>
+<div id="stagebar" hidden></div>
+<div id="talk" hidden><span></span><button id="talkplay" class="tb">Play</button><button id="talkstop" class="tb">Stop</button><button id="talkoff" class="tb">Turn off</button></div>
 <div id="status"></div>
 <div id="box">
+<div id="line"></div>
 <div id="att"></div>
 <textarea id="input" rows="1" placeholder="Message…" enterkeyhint="enter"></textarea>
-<div class="bar"><button id="add" class="icon" aria-label="Add"></button><button id="pill"></button><div id="chips"></div><button id="mic" class="icon" aria-label="Dictate"></button><button id="send" class="icon main" aria-label="Send"></button></div>
+<div class="bar"><input type="file" id="file" accept="image/*" multiple tabindex="-1" aria-hidden="true"><button id="add" class="icon" aria-label="Add"></button><button id="pill"></button><div id="quick"></div><div class="gap"></div><button id="mic" class="icon" aria-label="Dictate"></button><button id="send" class="icon main" aria-label="Send"></button></div>
 </div>
-<input type="file" id="file" accept="image/*" multiple hidden>
 </footer>
 </div>
+<section id="lock" hidden><img src="icon.png" alt=""><h1>Locked</h1><p></p><form id="lockform"><input id="lockpass" type="password" autocomplete="off" maxlength="200" placeholder="Password" aria-label="Password"><button class="wide main">Unlock</button></form><p class="err" role="alert"></p></section>
 <section id="pair" hidden><img src="icon.png" alt=""><h1>Pair this device</h1><p id="pairtext">Type the code QwkChat shows on your PC.</p>
 <form id="pairform"><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" placeholder="123 456" aria-label="Pairing code"><button class="wide main">Pair</button></form><button id="asguest" class="btn" hidden>Go on as a guest</button><p id="pairerr" class="err" role="alert"></p><details id="pairhelp"><summary><span class="q">?</span>Where is the code?</summary><p></p></details></section>
 <div id="scrim"></div>
-<nav id="side" aria-label="Menu"><div id="sidetop"></div><div id="sidelist"></div><div id="sidefoot"></div></nav>
-<section id="set" role="dialog" aria-modal="true" aria-label="Settings" hidden><header><button id="setback" class="icon" aria-label="Back"></button><h1></h1></header><p id="seterr" class="err" role="alert" hidden></p><div id="setbody"></div></section>
+<nav id="side" aria-label="Chats"><div id="sidetop"></div><div id="sidelist"></div><div id="sidefoot"></div></nav>
+<div id="setshade"></div>
+<section id="set" role="dialog" aria-modal="true" aria-label="Settings" hidden><nav id="setnav" aria-label="Settings"></nav><header><button id="setback" class="icon" aria-label="Back"></button><h1></h1><button id="setclose" class="icon" aria-label="Close"></button></header><p id="seterr" class="err" role="alert" hidden></p><div id="setbody"></div></section>
 <div id="shade" hidden></div>
-<section id="sheet" role="dialog" aria-modal="true" hidden><div class="grab"></div><div id="sheetbody"></div></section>
-<div id="view" role="dialog" aria-modal="true" hidden><div class="stage"><img alt=""></div><div class="viewbar"><span></span><a class="btn" download>Save</a><button class="btn" id="viewclose">Close</button></div></div>
+<div id="dock"><section id="sheet" role="dialog" aria-modal="true" hidden><div class="grab"></div><div id="sheetbody"></div></section></div>
+<div id="tip" role="tooltip" hidden></div>
+<div id="view" role="dialog" aria-modal="true" hidden><div class="stage"><img alt=""></div><div id="viewtext"></div><div class="viewbar"><span id="viewacts"></span><a class="btn" download>Save</a><button class="btn" id="viewclose">Close</button></div></div>
 <script src="app.js"></script></body></html>

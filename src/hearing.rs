@@ -259,7 +259,7 @@ impl Live {
         s.set_read_timeout(Some(Duration::from_secs(75))).ok()?;
         s.write_all(format!("POST /v1/audio/transcriptions/live?model=hearing HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes()).ok()?;
         let back = s.try_clone().ok()?;
-        let reader = std::thread::spawn(move || {
+        let reader = crate::seats::spawn(move || {
             let mut r = BufReader::new(back);
             let mut line = String::new();
             let mut text = SecureText::new();
@@ -300,7 +300,7 @@ pub fn once(a: &mut App, wav: SecureBuf, then: impl FnOnce(&mut App, Result<Secu
         return;
     };
     let (slot, exe, gw) = (a.hearing.clone(), program(&a.settings), a.gateway);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = ready(&slot, exe, gw, &m).and_then(|port| transcribe(port, &m, &wav));
         crate::later(move |a| {
             crate::talk::linger(a);

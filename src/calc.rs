@@ -347,13 +347,18 @@ pub fn clock_at(now: i64, offset: i64, date: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn clock(date: &str) -> Result<String, String> {
+/// This PC's time zone, in minutes from UTC.
+fn offset() -> i64 {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut z: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
     let kind = unsafe { GetTimeZoneInformation(&mut z) };
     // (1: winter time, 2: summer time)
     let bias = z.Bias + match kind { 1 => z.StandardBias, 2 => z.DaylightBias, _ => 0 };
-    clock_at(crate::session::now_secs() as i64, -bias as i64, date)
+    -bias as i64
+}
+
+pub fn clock(date: &str) -> Result<String, String> {
+    clock_at(crate::session::now_secs() as i64, offset(), date)
 }
 
 #[cfg(test)]

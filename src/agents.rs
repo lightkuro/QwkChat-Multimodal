@@ -33,6 +33,8 @@ pub struct Agent {
     pub voice_model: String,
     pub voice_name: String,
     pub voice_style: String,
+    /// its chats' model knows of the voice (see `Session::knows_voice`)
+    pub knows_voice: bool,
     /// a subagent: called by models for a task instead of being picked for a chat; `about` tells them what it's for
     pub sub: bool,
     pub about: String,
@@ -56,6 +58,7 @@ impl Agent {
             voice_model: String::new(),
             voice_name: String::new(),
             voice_style: String::new(),
+            knows_voice: false,
             sub: false,
             about: String::new(),
             vault: false,
@@ -81,7 +84,7 @@ impl Agent {
         json!({
             "id": self.id, "model": self.model, "thinking": self.effort.map(|e| e.label()), "sampling": self.sampling.to_json(),
             "switches": self.switches, "image_model": self.image_model, "voice_model": self.voice_model,
-            "voice_name": self.voice_name, "voice_style": self.voice_style, "subagent": self.sub,
+            "voice_name": self.voice_name, "voice_style": self.voice_style, "knows_voice": self.knows_voice, "subagent": self.sub,
         })
     }
 
@@ -106,6 +109,7 @@ impl Agent {
             voice_model: v["voice_model"].as_str().unwrap_or("").to_string(),
             voice_name: v["voice_name"].as_str().unwrap_or("").to_string(),
             voice_style: v["voice_style"].as_str().unwrap_or("").to_string(),
+            knows_voice: v["knows_voice"].as_bool().unwrap_or(false),
             sub: v["subagent"].as_bool().unwrap_or(false),
             about: v["about"].as_str().unwrap_or("").to_string(),
             vault,
@@ -306,6 +310,7 @@ mod tests {
         coder.switches.insert("conversational_mode".into(), true);
         coder.image_model = "comfyui".into();
         coder.voice_style = "calm, \"warm\"}}".into();
+        coder.knows_voice = true;
         assert_eq!((coder.switch("llama:gemma4-12b", "conversational_mode"), coder.switch("llama:other", "conversational_mode")), (Some(true), None));
         let mut secret = Agent::new("Diary");
         secret.instructions = SecureText::from_str("private-canary");

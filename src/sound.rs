@@ -101,7 +101,7 @@ impl Drop for Out {
 /// runs when the last one ended (the sender was dropped) or `cancel` was set.
 pub fn player(cancel: Arc<AtomicBool>, done: impl FnOnce() + Send + 'static) -> mpsc::Sender<SecureBuf> {
     let (tx, rx) = mpsc::channel::<SecureBuf>();
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let mut out: Option<Out> = None;
         let mut open = true;
         while !cancel.load(Ordering::SeqCst) {
@@ -225,7 +225,7 @@ fn rms(pcm: &[u8]) -> f32 {
 /// Listen until `stop`. While `paused` nothing is kept (the app itself is speaking). `hang_ms`: how long a pause
 /// ends what's being said.
 pub fn listen(stop: Arc<AtomicBool>, paused: Arc<AtomicBool>, hang_ms: usize, mut got: impl FnMut(Heard) + Send + 'static) {
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let mut turns = Turns::new(hang_ms);
         #[cfg(feature = "trace")]
         if std::env::var_os("QWKCHAT_TEST").is_some() {

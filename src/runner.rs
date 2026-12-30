@@ -68,7 +68,7 @@ pub fn fenced(t: &str) -> String {
 }
 
 fn docker(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("docker").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).output().map_err(|_| "Docker isn't installed. Settings › Extensions can run code on this PC instead.".to_string())
+    Command::new("docker").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).output().map_err(|_| "Docker isn't installed. Settings › Extensions › Run code can run code on this PC instead.".to_string())
 }
 
 /// Is everything there to run code in a container?
@@ -77,10 +77,10 @@ pub fn ready(how: &How) -> Result<(), String> {
         return Ok(());
     }
     if !docker(&["version", "--format", "{{.Server.Version}}"])?.status.success() {
-        return Err("Docker Desktop isn't running. Start it, or let code run on this PC (Settings › Extensions).".into());
+        return Err("Docker Desktop isn't running. Start it, or let code run on this PC (Settings › Extensions › Run code).".into());
     }
     if !docker(&["image", "inspect", &how.image])?.status.success() {
-        return Err(format!("The container image {} isn't on this PC yet. Settings › Extensions has a button that gets it.", how.image));
+        return Err(format!("The container image {} isn't on this PC yet. Settings › Extensions › Run code has a button that gets it.", how.image));
     }
     Ok(())
 }
@@ -103,7 +103,7 @@ fn in_box(how: &How, lang: &str, code: &str, cancel: &AtomicBool) -> Result<Ran,
     let program: &[&str] = match lang {
         "python" => &["python3", "-u", "-"],
         "shell" => &["sh", "-s"],
-        _ => return Err("the container has Python and sh. PowerShell and cmd only run on this PC (Settings › Extensions)".into()),
+        _ => return Err("the container has Python and sh. PowerShell and cmd only run on this PC (Settings › Extensions › Run code)".into()),
     };
     ready(how)?;
     let mut id = [0u8; 6];
@@ -151,14 +151,14 @@ fn watch(mut c: Command, input: Option<&str>, secs: u32, cancel: &AtomicBool, ki
     let tree = crate::plugins::Tree::new(&child);
     if let (Some(text), Some(mut w)) = (input, child.stdin.take()) {
         let text = SecureText::from_str(text);
-        std::thread::spawn(move || {
+        crate::seats::spawn(move || {
             let _ = w.write_all(text.as_str().as_bytes());
         });
     }
     let out = Arc::new(Mutex::new((Vec::<u8>::new(), 0usize)));
     let read = |mut r: Box<dyn Read + Send>| {
         let out = out.clone();
-        std::thread::spawn(move || {
+        crate::seats::spawn(move || {
             let mut b = [0u8; 8192];
             while let Ok(n) = r.read(&mut b) {
                 if n == 0 {
@@ -220,10 +220,10 @@ pub fn preview(html: &str, net: bool) -> Result<String, String> {
             let port = l.local_addr().map_err(|e| e.to_string())?.port();
             let page = Arc::new(Mutex::new((String::new(), SecureText::new(), false)));
             let p = page.clone();
-            std::thread::spawn(move || {
+            crate::seats::spawn(move || {
                 for c in l.incoming().flatten() {
                     let p = p.clone();
-                    std::thread::spawn(move || serve(c, port, &p));
+                    crate::seats::spawn(move || serve(c, port, &p));
                 }
             });
             SHOWN.get_or_init(|| Shown { port, page })

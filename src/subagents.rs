@@ -57,6 +57,7 @@ pub fn list(a: &App) -> Vec<(String, String)> {
 fn ask_of(a: &App, g: &Agent) -> Option<Ask> {
     let model = if g.model.is_empty() { a.endpoint.preset.clone() } else { g.model.clone() };
     let mut ask = choices::ask_for(a, g, &model)?;
+    ask.instructions = a.settings.lead(&ask.instructions);
     ask.offer = Offer { small: a.settings.ext.small_tools, web: a.session.search && a.search == crate::SearchState::On, ..Offer::default() };
     ask.web = ask.offer.web.then(|| a.settings.clone());
     Some(ask)
@@ -82,7 +83,7 @@ pub fn call(a: &mut App, row: usize, args: &serde_json::Value, cancel: &Arc<Atom
     }
     if args["wait"].as_bool() == Some(false) {
         a.errands.push(Errand { ask, who, task: SecureText::from_str(&task), chat: a.session.id, row: None, cancel: Cancel::new() });
-        a.errand_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), || crate::app(tick));
+        a.errand_timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), crate::seats::seated(|| crate::app(tick)));
         return Ok(Some(format!("{} has the task and will work on it once this reply is finished. Its answer comes to you as a message later. Don't guess what it will say.", g.name)));
     }
     let m = &mut a.session.messages[row];
@@ -94,7 +95,7 @@ pub fn call(a: &mut App, row: usize, args: &serde_json::Value, cancel: &Arc<Atom
     // Stop reaches it while it waits for its first word, too
     let over = Arc::new(AtomicBool::new(false));
     let (o, api2, c2) = (over.clone(), api.clone(), cancel.clone());
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         while !o.load(Ordering::SeqCst) {
             if c2.load(Ordering::SeqCst) {
                 api2.cancel();
@@ -104,7 +105,7 @@ pub fn call(a: &mut App, row: usize, args: &serde_json::Value, cancel: &Arc<Atom
         }
     });
     crate::extensions::tell(cancel, &format!("{} is working on it ({})…", g.name, ask.name));
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = work(&ask, &task, room, &api, &|look| {
             let c = c.clone();
             later(move |a| {
@@ -228,7 +229,7 @@ pub fn tick(a: &mut App) {
     b.set_scroll_end(b.get_scroll_end() + 1);
     b.set_status_text(format!("{} is working in the background…", who.1).into());
     let room = swap::room(a);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = work(&ask, task.as_str(), room, &cancel, &|look| {
             later(move |a| {
                 if a.session.id == chat && a.errands.iter().any(|e| e.row == Some(row)) {

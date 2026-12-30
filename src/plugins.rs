@@ -3,6 +3,8 @@
 //! process: QwkChat writes one JSON request to its input and reads one JSON answer from its output, then the
 //! process ends. Nothing is written to disk on the way.
 //!
+//! A plugin can also offer tools to models (`"mcp"`: the program to run as an MCP server; see `addons`).
+//!
 //! Safety, as far as an app can give it:
 //! - every plugin is off until you turn it on, after seeing what it runs and what it is sent;
 //! - it is sent only the text after its command, and the chat so far only if its manifest asks (and says so);
@@ -21,8 +23,23 @@
 //!   "reads_chat": false, "timeout": 60 }
 //! ```
 //! Request (stdin): `{"qwkchat":1,"command":"wc","input":"…","private":false,"chat":[{"role":"user","content":"…"}]}`
-//! (`chat` only with `reads_chat`). Answer (stdout): `{"text":"markdown","images":[{"data":"<base64>"}],
+//! (`chat` only with `reads_chat`). `QWKTRAY_DIR` in its environment is the folder QwkTray is in. Answer (stdout): `{"text":"markdown","images":[{"data":"<base64>"}],
 //! "prompt":"text for the message box","error":"…"}`, every field optional.
+//!
+//! For the voice library (`recordings`): more kinds of files to choose from, and a box for a link. A link goes to `run`
+//! as `{"qwkchat":1,"recording":"https://…","folder":"C:\\…"}`; it puts the sound in that folder, which is deleted
+//! afterwards, and answers `{"sound":"clip.m4a","name":"Its title"}` or `{"error":"…"}`.
+//! ```json
+//! { "name": "Clips", "run": ["clips.exe"], "timeout": 300,
+//!   "recordings": { "files": ["mp4"], "link": "Or a link to a video", "button": "Get its sound", "tip": "…" } }
+//! ```
+//!
+//! With tools (each of the last two is optional):
+//! ```json
+//! { "name": "Files", "mcp": ["python", "-I", "server.py"], "timeout": 60,
+//!   "agent": { "name": "File helper", "instructions": "You help with …" },
+//!   "starters": [{ "where": "workflows", "title": "Have a model make one", "text": "Say what you want", "prompt": "Make a " }] }
+//! ```
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +69,28 @@ pub struct Cmd {
     pub help: String,
 }
 
+/// A button that begins a chat with the plugin's tools.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Starter {
+    /// where it is ("workflows": the sheet that adds one)
+    pub place: String,
+    pub title: String,
+    pub text: String,
+    /// what the message box gets
+    pub prompt: String,
+}
+
+/// What a plugin adds to the voice library.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recordings {
+    /// kinds of files to choose from, by the end of their name ("mp4")
+    pub files: Vec<String>,
+    /// what's in the box for a link ("": no box), the button beside it, and what that does
+    pub link: String,
+    pub button: String,
+    pub tip: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plugin {
     /// its folder's name
@@ -61,6 +100,12 @@ pub struct Plugin {
     pub version: String,
     /// the program and its arguments (the program: a file in the folder, or a name found on PATH)
     pub run: Vec<String>,
+    /// the same for the MCP server whose tools it offers (empty: none)
+    pub mcp: Vec<String>,
+    /// an agent made for those tools: its name and instructions
+    pub agent: Option<(String, String)>,
+    pub starters: Vec<Starter>,
+    pub recordings: Recordings,
     pub commands: Vec<Cmd>,
     /// it is sent the chat so far, not only its command's text
     pub reads_chat: bool,
@@ -73,12 +118,27 @@ pub struct Plugin {
 impl Plugin {
     /// "python -I main.py", for showing what turning it on runs.
     pub fn run_line(&self) -> String {
-        self.run.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+        let line = |l: &[String]| l.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+        [&self.run, &self.mcp].into_iter().filter(|l| !l.is_empty()).map(|l| line(l)).collect::<Vec<_>>().join(" and ")
     }
 
     /// What it gets, in words.
-    pub fn sees(&self) -> &'static str {
-        if self.reads_chat { "the text after its command, and the whole chat so far" } else { "only the text after its command" }
+    pub fn sees(&self) -> String {
+        let mut l = Vec::new();
+        if !self.commands.is_empty() {
+            l.push("the text after its command");
+            if self.reads_chat {
+                l.push("the whole chat so far");
+            }
+        }
+        if !self.mcp.is_empty() {
+            l.push("what a model writes to its tools");
+        }
+        if !self.recordings.link.is_empty() {
+            l.push("the links you give it for a voice");
+        }
+        let all = l.join(", and ");
+        if self.reads_chat && !self.commands.is_empty() { all } else { format!("only {all}") }
     }
 }
 
@@ -130,7 +190,7 @@ pub fn load_from(root: &Path) -> Vec<Plugin> {
 
 fn parse(d: &Path) -> Plugin {
     let id = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut p = Plugin { id: id.clone(), name: id, description: String::new(), version: String::new(), run: Vec::new(), commands: Vec::new(), reads_chat: false, timeout: Duration::from_secs(60), dir: d.to_path_buf(), error: None };
+    let mut p = Plugin { id: id.clone(), name: id, description: String::new(), version: String::new(), run: Vec::new(), mcp: Vec::new(), agent: None, starters: Vec::new(), recordings: Recordings::default(), commands: Vec::new(), reads_chat: false, timeout: Duration::from_secs(60), dir: d.to_path_buf(), error: None };
     let file = d.join("plugin.json");
     let v: Value = match std::fs::metadata(&file) {
         Ok(m) if m.len() > MAX_MANIFEST => {
@@ -153,25 +213,33 @@ fn parse(d: &Path) -> Plugin {
     p.version = text("version", 20);
     p.reads_chat = v["reads_chat"].as_bool().unwrap_or(false);
     p.timeout = Duration::from_secs(v["timeout"].as_u64().unwrap_or(60).clamp(1, 900));
-    p.run = match &v["run"] {
+    let line = |k: &str| match &v[k] {
         Value::String(s) => vec![s.clone()],
         Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
         _ => Vec::new(),
     };
+    (p.run, p.mcp) = (line("run"), line("mcp"));
     let err = |m: &str| Some(m.to_string());
-    if p.run.is_empty() || p.run[0].trim().is_empty() {
-        p.error = err("plugin.json doesn't say what to run (\"run\").");
+    let named = |l: &Vec<String>| l.first().is_some_and(|x| !x.trim().is_empty());
+    if !named(&p.run) && !named(&p.mcp) {
+        p.error = err("plugin.json doesn't say what to run (\"run\", or \"mcp\" for tools).");
         return p;
     }
-    let prog = &p.run[0];
-    if prog.contains("..") || Path::new(prog).is_absolute() {
-        p.error = err("\"run\" must name a file in the plugin's folder, or a program such as python.");
+    let wrong = [("run", &p.run), ("mcp", &p.mcp)].into_iter().find_map(|(key, l)| {
+        let prog = l.first()?;
+        if prog.trim().is_empty() || prog.contains("..") || Path::new(prog).is_absolute() {
+            return Some(format!("\"{key}\" must name a file in the plugin's folder, or a program such as python."));
+        }
+        (prog.contains(['/', '\\']) && !d.join(prog).is_file()).then(|| format!("{prog} isn't in the plugin's folder."))
+    });
+    if wrong.is_some() {
+        p.error = wrong;
         return p;
     }
-    if prog.contains(['/', '\\']) && !d.join(prog).is_file() {
-        p.error = Some(format!("{prog} isn't in the plugin's folder."));
-        return p;
-    }
+    let some = |v: &Value, max: usize| v.as_str().unwrap_or("").trim().chars().take(max).collect::<String>();
+    p.agent = Some((some(&v["agent"]["name"], 40), some(&v["agent"]["instructions"], 8000))).filter(|g| !g.0.is_empty() && !g.1.is_empty());
+    // (a space at the end of its prompt is wanted: the user types on from there)
+    p.starters = v["starters"].as_array().into_iter().flatten().take(4).map(|s| Starter { place: some(&s["where"], 20), title: some(&s["title"], 60), text: some(&s["text"], 120), prompt: s["prompt"].as_str().unwrap_or("").chars().take(400).collect() }).filter(|s| !s.title.is_empty()).collect();
     for c in v["commands"].as_array().into_iter().flatten() {
         let name = c["name"].as_str().unwrap_or("").trim().trim_start_matches('/').to_ascii_lowercase();
         if !valid_name(&name) {
@@ -185,8 +253,18 @@ fn parse(d: &Path) -> Plugin {
         let s = |k: &str, max: usize| c[k].as_str().unwrap_or("").chars().take(max).collect::<String>();
         p.commands.push(Cmd { name, args: s("args", 40), help: s("help", 120) });
     }
-    if p.commands.is_empty() {
+    let r = &v["recordings"];
+    let kind = |k: &str| k.trim_start_matches('.').to_ascii_lowercase();
+    p.recordings = Recordings {
+        files: r["files"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(kind)).filter(|k| !k.is_empty() && k.len() <= 8 && k.bytes().all(|b| b.is_ascii_alphanumeric())).take(20).collect(),
+        link: some(&r["link"], 60),
+        button: Some(some(&r["button"], 30)).filter(|b| !b.is_empty()).unwrap_or_else(|| "Get its sound".into()),
+        tip: some(&r["tip"], 160),
+    };
+    if p.commands.is_empty() && p.mcp.is_empty() && p.recordings.link.is_empty() {
         p.error = err("plugin.json lists no commands.");
+    } else if p.run.is_empty() && !(p.commands.is_empty() && p.recordings.link.is_empty()) {
+        p.error = err("plugin.json doesn't say what to run for its commands or links (\"run\").");
     }
     p
 }
@@ -243,28 +321,62 @@ pub struct Answer {
     pub prompt: Option<SecureText>,
 }
 
-/// Run a plugin once: `request` (JSON) on its input, its answer read from its output. `cancel` stops it.
-pub fn run(p: &Plugin, request: &SecureBuf, cancel: &Arc<AtomicBool>) -> Result<Answer, String> {
-    let mut cmd = Command::new(resolve_program(p));
-    cmd.args(&p.run[1..]).current_dir(&p.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).env("QWKCHAT_PLUGIN", "1");
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// Start one of a plugin's programs, without a window and with its input and output here.
+fn spawn(p: &Plugin, line: &[String]) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(resolve_program(p, &line[0]));
+    cmd.args(&line[1..]).current_dir(&p.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env("QWKCHAT_PLUGIN", "1").env("QWKTRAY_DIR", crate::server::launcher_dir()).creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn().map_err(|e| format!("couldn't start {} ({e})", line[0]))
+}
+
+/// Start its MCP server.
+pub fn open(p: &Plugin) -> Result<std::process::Child, String> {
+    spawn(p, &p.mcp)
+}
+
+/// Run a plugin's command once.
+pub fn run(p: &Plugin, request: &SecureBuf, cancel: &AtomicBool) -> Result<Answer, String> {
+    parse_answer(exchange(p, request, cancel)?.as_bytes())
+}
+
+/// Have a plugin fetch what a link leads to, into `folder`: the file, and its title.
+pub fn recording(p: &Plugin, link: &str, folder: &Path, cancel: &AtomicBool) -> Result<(PathBuf, String), String> {
+    let mut req = SecureBuf::with_capacity(1024);
+    let _ = serde_json::to_writer(&mut req, &serde_json::json!({"qwkchat": 1, "recording": link, "folder": folder.display().to_string()}));
+    sound_in(exchange(p, &req, cancel)?.as_bytes(), folder)
+}
+
+fn sound_in(answer: &[u8], folder: &Path) -> Result<(PathBuf, String), String> {
+    let v: Value = serde_json::from_slice(answer).map_err(|_| "its answer wasn't JSON".to_string())?;
+    if let Some(e) = v["error"].as_str().filter(|e| !e.is_empty()) {
+        return Err(e.chars().take(300).collect());
     }
-    let mut child = cmd.spawn().map_err(|e| format!("couldn't start {} ({e})", p.run[0]))?;
+    // (only a file in that folder, whatever it says)
+    let name = v["sound"].as_str().and_then(|s| Path::new(s).file_name()).ok_or("it gave no sound")?;
+    let file = folder.join(name);
+    if !file.is_file() {
+        return Err("it left no sound".into());
+    }
+    Ok((file, v["name"].as_str().unwrap_or("").trim().chars().take(60).collect()))
+}
+
+/// `request` (JSON) on its input, its answer read from its output. `cancel` stops it.
+fn exchange(p: &Plugin, request: &SecureBuf, cancel: &AtomicBool) -> Result<SecureBuf, String> {
+    let mut child = spawn(p, &p.run)?;
     // the plugin and anything it starts end together: on Stop, on the time limit, and when it's done
     let _tree = Tree::new(&child);
     let mut stdin = child.stdin.take().unwrap();
     let req = request.clone();
     // writing and reading on their own threads, so a plugin that reads late (or not at all) can't block us
-    let writer = std::thread::spawn(move || {
+    let writer = crate::seats::spawn(move || {
         let _ = stdin.write_all(req.as_bytes());
     });
     let mut stdout = child.stdout.take().unwrap();
     let too_big = Arc::new(AtomicBool::new(false));
     let flag = too_big.clone();
-    let reader = std::thread::spawn(move || -> Result<SecureBuf, String> {
+    let reader = crate::seats::spawn(move || -> Result<SecureBuf, String> {
         let mut out = SecureBuf::with_capacity(16 * 1024);
         loop {
             let spare = out.spare(64 * 1024);
@@ -280,7 +392,7 @@ pub fn run(p: &Plugin, request: &SecureBuf, cancel: &Arc<AtomicBool>) -> Result<
         }
     });
     let mut stderr = child.stderr.take().unwrap();
-    let err_reader = std::thread::spawn(move || {
+    let err_reader = crate::seats::spawn(move || {
         let mut e = Vec::new();
         let _ = (&mut stderr).take(4096).read_to_end(&mut e);
         String::from_utf8_lossy(&e).trim().lines().last().unwrap_or("").chars().take(200).collect::<String>()
@@ -313,14 +425,15 @@ pub fn run(p: &Plugin, request: &SecureBuf, cancel: &Arc<AtomicBool>) -> Result<
     if out.len() == 0 {
         return Err(if !status.success() && !errtext.is_empty() { format!("it failed: {errtext}") } else { format!("it gave no answer (exit code {})", status.code().unwrap_or(-1)) });
     }
-    parse_answer(out.as_bytes())
+    Ok(out)
 }
 
 /// A Windows job object holding a plugin's process and its children: dropping it ends them all.
 pub struct Tree(windows_sys::Win32::Foundation::HANDLE);
 
-// SAFETY: a job handle may be used and closed from any thread.
+// SAFETY: a job handle may be used and closed from any thread, and nothing is done with a shared one.
 unsafe impl Send for Tree {}
+unsafe impl Sync for Tree {}
 
 impl Tree {
     pub fn new(child: &std::process::Child) -> Option<Tree> {
@@ -350,9 +463,19 @@ impl Drop for Tree {
 }
 
 /// A program named without a folder (`python`) is found on PATH; one in the plugin's folder by its full path.
-fn resolve_program(p: &Plugin) -> PathBuf {
-    let local = p.dir.join(&p.run[0]);
-    if local.is_file() { local } else { PathBuf::from(&p.run[0]) }
+fn resolve_program(p: &Plugin, name: &str) -> PathBuf {
+    let local = p.dir.join(name);
+    if local.is_file() {
+        return local;
+    }
+    // (Windows only looks for .exe files by itself, and npx and the like are scripts)
+    let script = || {
+        let path = std::env::var_os("PATH")?;
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let at = |ext: &str| dirs.iter().map(|d| d.join(format!("{name}{ext}"))).find(|f| f.is_file());
+        if Path::new(name).extension().is_some() || at(".exe").is_some() { None } else { at(".cmd").or_else(|| at(".bat")) }
+    };
+    script().unwrap_or_else(|| PathBuf::from(name))
 }
 
 pub fn parse_answer(bytes: &[u8]) -> Result<Answer, String> {
@@ -402,8 +525,28 @@ mod tests {
         let own = root.join("own");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("plugin.json"), r#"{"run":"python","commands":[{"name":"compact"}]}"#).unwrap();
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("plugin.json"), r#"{"name":"Files","mcp":["python","s.py"],"agent":{"name":"Helper","instructions":"Help."},"starters":[{"where":"workflows","title":"Go","prompt":"Make a "},{"title":""}]}"#).unwrap();
+        for (id, text) in [("t2", r#"{"mcp":["..\x.exe"]}"#), ("t3", r#"{"mcp":["x"],"commands":[{"name":"y"}]}"#)] {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+            std::fs::write(root.join(id).join("plugin.json"), text).unwrap();
+        }
         let ps = load_from(&root);
-        assert_eq!(ps.len(), 3);
+        assert_eq!(ps.len(), 6);
+        let t = ps.iter().find(|p| p.id == "tools").unwrap();
+        assert_eq!((t.error.as_deref(), t.run_line().as_str(), t.starters.len(), t.starters[0].prompt.as_str()), (None, "python s.py", 1, "Make a "));
+        std::fs::create_dir_all(root.join("clips")).unwrap();
+        std::fs::write(root.join("clips").join("plugin.json"), r#"{"run":"clips.exe","recordings":{"files":[".MP4","a b","webm"],"link":"Or a link"}}"#).unwrap();
+        let c = load_from(&root).into_iter().find(|p| p.id == "clips").unwrap();
+        assert_eq!((c.error.as_deref(), c.recordings.files.join(" ").as_str(), c.recordings.button.as_str(), c.sees().as_str()), (None, "mp4 webm", "Get its sound", "only the links you give it for a voice"));
+        std::fs::write(root.join("clip.m4a"), "x").unwrap();
+        let sound = |t: &str| sound_in(t.as_bytes(), &root);
+        assert_eq!(sound(r#"{"sound":"clip.m4a","name":" A title "}"#).unwrap(), (root.join("clip.m4a"), "A title".to_string()));
+        assert_eq!(sound(r#"{"sound":"C:\\Windows\\clip.m4a"}"#).unwrap().0, root.join("clip.m4a"));
+        assert!(sound(r#"{"sound":"..\\x\\none.m4a"}"#).is_err() && sound(r#"{"sound":".."}"#).is_err() && sound(r#"{"error":"no such video"}"#).unwrap_err() == "no such video");
+        assert!(t.agent.as_ref().is_some_and(|g| g.0 == "Helper") && t.sees().contains("tools"));
+        assert!(ps.iter().filter(|p| p.id == "t2" || p.id == "t3").all(|p| p.error.is_some()));
         let wc = ps.iter().find(|p| p.id == "wc").unwrap();
         assert_eq!((wc.error.as_deref(), wc.commands[0].name.as_str(), wc.reads_chat, wc.timeout.as_secs()), (None, "wc", true, 900));
         assert_eq!(wc.run_line(), "python -I main.py");

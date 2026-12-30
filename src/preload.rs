@@ -52,9 +52,9 @@ fn start(a: &mut App) {
     let room = swap::room(a);
     touched();
     a.preload = Some(Preload { model: model.clone(), ready: false });
-    a.preload_timer.start(slint::TimerMode::Repeated, Duration::from_secs(3), || app(tick));
+    a.preload_timer.start(slint::TimerMode::Repeated, Duration::from_secs(3), crate::seats::seated(|| app(tick)));
     crate::refresh_status(a);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         if let Some(room) = room {
             swap::make_room(&room, &model, &|| false, &|_| {});
         }
@@ -105,7 +105,7 @@ fn drop_it(a: &mut App, tell: bool) -> Option<std::thread::JoinHandle<()>> {
     if tell {
         flash(a, "Nothing was sent, so the model is unloaded again");
     }
-    Some(std::thread::spawn(move || {
+    Some(crate::seats::spawn(move || {
         if server::gateway_busy(port, &p.model) == Some(false) {
             let _r = server::gateway_unload(port, &p.model);
             #[cfg(any(debug_assertions, feature = "trace"))]

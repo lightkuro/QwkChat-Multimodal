@@ -77,7 +77,7 @@ pub fn refresh(a: &mut App) {
                 .collect();
             let name = match a.session.compose { crate::Compose::Chat => "New chat", crate::Compose::Picture => "New pictures", crate::Compose::Speech => "New clips" };
             let draft = a.session.is_empty().then_some((a.session.folder, name));
-            rows(&folders, &chats, &|id| a.folders_shown.contains(&id), a.session.id, draft)
+            rows(&folders, &chats, &|id| a.seat != 0 || a.folders_shown.contains(&id), a.session.id, draft)
         }
         None => Vec::new(),
     };
@@ -212,7 +212,7 @@ pub fn unlock(a: &mut App, pass: &str) {
     b.set_working(true);
     let pass = SecureText::from_str(pass);
     // (slow on purpose, so passwords can't be tried fast: off the window's thread)
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let key = Vault::folder_key(&f, pass.as_str());
         drop(pass);
         crate::later(move |a| {
@@ -435,8 +435,12 @@ pub fn new_chat_in(a: &mut App, folder: &str) {
         toggle(a, folder);
         return;
     }
-    let agent = v.folder(f).map(|x| x.agent.clone()).unwrap_or_default();
-    crate::new_chat(a);
+    crate::new_chat_at(a, f);
+}
+
+/// The chat that was just begun belongs in this folder, with the folder's agent.
+pub fn stay_in(a: &mut App, f: u64) {
+    let Some(agent) = a.vault.as_ref().filter(|v| v.folder_open(f)).and_then(|v| v.folder(f)).map(|x| x.agent.clone()) else { return };
     a.session.folder = f;
     a.session.created = now_secs();
     a.folders_shown.insert(f);
@@ -445,7 +449,6 @@ pub fn new_chat_in(a: &mut App, folder: &str) {
     }
     // (the folder's own agents are for its chats)
     crate::choices::sync_agents(a);
-    refresh(a);
 }
 
 #[cfg(test)]

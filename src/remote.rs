@@ -22,6 +22,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::os::windows::process::CommandExt;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::guests::Guests;
+use crate::seats::Device;
 use crate::secure::{SecureBuf, SecureText};
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -52,16 +54,28 @@ pub enum Command {
     Listen(Option<usize>),
     /// write down what's said in this recording
     Hear(SecureBuf, std::sync::mpsc::Sender<Result<SecureText, String>>),
-    /// yes or no to a change to an image app that waits (its number)
+    /// yes or no to an add-on's question that waits (its number)
     Allow(u64, bool),
     Stop,
-    /// from one of the user's own devices: the saved chats, the settings, the agents (see `phone.rs`)
-    Own(Value, std::sync::mpsc::Sender<Value>),
+    /// a message in line: now, edit or drop
+    Queue(String, u64),
+    /// read replies aloud on the device
+    Aloud(bool),
+    /// conversation: replies are short and spoken
+    Talk(bool),
+    /// it has played that reading to the end
+    Heard(u64),
+    /// a device needs a seat (see `seats.rs`)
+    Sit(Arc<Device>, std::sync::mpsc::Sender<()>),
+    /// from one of the user's own devices: the saved chats, the settings, the agents (see `phone.rs`), and whether
+    /// the connection is encrypted
+    Own(Value, bool, std::sync::mpsc::Sender<Value>),
     Compact,
     Thinking(String),
     Search(bool),
     /// let the model make pictures and speech in this chat
     Create(bool),
+    KnowsVoice(bool),
     /// what the message box makes: chat, picture or speech
     Compose(String),
     /// one of the model's own switches (`conversational_mode`, …)
@@ -81,34 +95,226 @@ pub enum Command {
 #[derive(Default)]
 struct Snapshot {
     version: u64,
+    /// everything but the rows
     json: SecureBuf,
+    /// which chat it is
+    chat: String,
+    /// the rows, one after another, and for each: where it is, a hash of it, and the version it last changed in
+    rows: SecureBuf,
+    index: Vec<(usize, usize, u64, u64)>,
     pictures: Vec<Media>,
+}
+
+impl Snapshot {
+    /// For a page that has version `since` of chat `have`: the chat, with the rows that are new to it.
+    fn page(&self, since: u64, have: &str, own: bool) -> SecureBuf {
+        let since = if have == self.chat { since } else { 0 };
+        let new: Vec<usize> = (0..self.index.len()).filter(|i| self.index[*i].3 > since).collect();
+        let size: usize = new.iter().map(|i| self.index[*i].1 - self.index[*i].0 + 12).sum();
+        let mut b = SecureBuf::with_capacity(self.json.len() + size + 128);
+        b.extend(format!("{{\"version\":{},\"own\":{own},\"count\":{},\"rows\":{{", self.version, self.index.len()).as_bytes());
+        for (k, i) in new.iter().enumerate() {
+            b.extend(format!("{}\"{i}\":", if k > 0 { "," } else { "" }).as_bytes());
+            b.extend(&self.rows.as_bytes()[self.index[*i].0..self.index[*i].1]);
+        }
+        b.extend(b"},\"chat\":");
+        b.extend(if self.json.is_empty() { b"null" } else { self.json.as_bytes() });
+        b.push(b'}');
+        b
+    }
+}
+
+fn hash(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
 }
 
 /// A picture or sound of the chat: the name the page asks for it by (it changes with its content), its type, itself.
 pub type Media = (String, &'static str, SecureBuf);
 
+/// What a device sees and hears of its seat.
 pub struct Hub {
     /// the picture being drawn, as far as it is
     preview: Mutex<SecureBuf>,
     snap: Mutex<Snapshot>,
     cv: Condvar,
+    say: Mutex<Say>,
+    /// more of it is there, or it ended
+    said: Condvar,
+    /// when the device last asked for something, and whether the seat has ended
+    seen: Mutex<Instant>,
+    gone: AtomicBool,
+}
+
+/// Something being read on the device, in parts as they're made.
+#[derive(Default)]
+struct Say {
+    /// 0: nothing
+    turn: u64,
+    parts: Vec<SecureBuf>,
+    done: bool,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)
 }
 
 impl Hub {
     pub fn new() -> Arc<Hub> {
-        Arc::new(Hub { preview: Mutex::new(SecureBuf::new()), snap: Mutex::new(Snapshot::default()), cv: Condvar::new() })
+        Arc::new(Hub { preview: Mutex::new(SecureBuf::new()), snap: Mutex::new(Snapshot { version: now_ms(), ..Snapshot::default() }), cv: Condvar::new(), say: Mutex::default(), said: Condvar::new(), seen: Mutex::new(Instant::now()), gone: AtomicBool::new(false) })
     }
 
-    /// New state for the page; `pictures` only when they changed.
-    pub fn publish(&self, json: SecureBuf, pictures: Option<Vec<Media>>) {
+    /// New state for the page: which chat, everything but its rows, the rows; `pictures` only when they changed.
+    pub fn publish(&self, chat: &str, json: SecureBuf, rows: &[Value], pictures: Option<Vec<Media>>) {
+        let mut buf = SecureBuf::with_capacity(self.snap.lock().unwrap().rows.len() + 4096);
+        let mut ends = Vec::with_capacity(rows.len());
+        for r in rows {
+            let _ = serde_json::to_writer(&mut buf, r);
+            ends.push(buf.len());
+        }
         let mut s = self.snap.lock().unwrap();
-        s.version += 1;
+        // (by the clock, so that a device that goes to another seat always sees a newer one)
+        s.version = now_ms().max(s.version + 1);
+        let (version, same) = (s.version, s.chat == chat);
+        let mut from = 0;
+        let index = ends
+            .into_iter()
+            .enumerate()
+            .map(|(i, to)| {
+                let h = hash(&buf.as_bytes()[from..to]);
+                let was = s.index.get(i).filter(|o| same && o.2 == h).map(|o| o.3);
+                let e = (from, to, h, was.unwrap_or(version));
+                from = to;
+                e
+            })
+            .collect();
+        s.index = index;
+        s.rows = buf;
         s.json = json;
+        s.chat = chat.to_string();
         if let Some(p) = pictures {
             s.pictures = p;
         }
         self.cv.notify_all();
+    }
+
+    /// A device comes (back) here: all of it is new to it.
+    pub fn renew(&self) {
+        let mut s = self.snap.lock().unwrap();
+        s.version = now_ms().max(s.version + 1);
+        let v = s.version;
+        s.index.iter_mut().for_each(|r| r.3 = v);
+    }
+
+    /// The seat has ended.
+    pub fn leave(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.hush();
+        self.wipe();
+    }
+
+    pub fn gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
+    /// The device has gone to another seat: a request that waits here ends.
+    pub fn moved(&self) {
+        let _s = self.snap.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    pub fn touch(&self) {
+        *self.seen.lock().unwrap() = Instant::now();
+    }
+
+    pub fn idle(&self) -> Duration {
+        self.seen.lock().unwrap().elapsed()
+    }
+
+    /// Where a reading's sound goes: to the device, part by part. `done` once it was heard there (or can't have been
+    /// anymore).
+    pub fn player(self: Arc<Self>, cancel: Arc<AtomicBool>, done: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Sender<SecureBuf> {
+        let (tx, rx) = std::sync::mpsc::channel::<SecureBuf>();
+        let turn = crate::seats::number();
+        *self.say.lock().unwrap() = Say { turn, ..Say::default() };
+        crate::seats::spawn(move || {
+            let mine = || !cancel.load(Ordering::SeqCst) && !self.gone() && self.say.lock().unwrap().turn == turn;
+            let dirty = || crate::later(|a| a.remote_dirty = true);
+            let mut until = Instant::now();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(wav) if mine() => {
+                        until = until.max(Instant::now()) + Duration::from_secs_f64(crate::clip::Clip { wav: wav.clone() }.secs());
+                        let first = {
+                            let mut s = self.say.lock().unwrap();
+                            s.parts.push(wav);
+                            s.parts.len() == 1
+                        };
+                        self.said.notify_all();
+                        if first {
+                            dirty();
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if mine() => {}
+                    _ => break,
+                }
+            }
+            if mine() {
+                self.say.lock().unwrap().done = true;
+                self.said.notify_all();
+                dirty();
+            }
+            // (a device that has gone quiet doesn't hold things up)
+            until += Duration::from_secs(12);
+            let left = mine();
+            while mine() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            if left {
+                if mine() {
+                    self.hush();
+                }
+                dirty();
+            }
+            done();
+        });
+        tx
+    }
+
+    /// Nothing is read anymore.
+    pub fn hush(&self) {
+        *self.say.lock().unwrap() = Say::default();
+        self.said.notify_all();
+    }
+
+    /// Piece `i` of reading `turn`, when it's there. None: that was all.
+    fn piece(&self, turn: u64, i: usize) -> Option<SecureBuf> {
+        let mut s = self.say.lock().unwrap();
+        loop {
+            if s.turn != turn || self.gone() || (s.done && i >= s.parts.len()) {
+                return None;
+            }
+            if let Some(p) = s.parts.get(i) {
+                return Some(p.clone());
+            }
+            s = self.said.wait_timeout(s, Duration::from_secs(1)).unwrap().0;
+        }
+    }
+
+    /// The device played `turn` to its end.
+    pub fn heard(&self, turn: u64) {
+        let mut s = self.say.lock().unwrap();
+        if s.turn == turn {
+            *s = Say::default();
+        }
+    }
+
+    /// What's being read, for the page.
+    pub fn saying(&self) -> Value {
+        let s = self.say.lock().unwrap();
+        if s.turn == 0 { Value::Null } else { serde_json::json!({"turn": s.turn, "begun": !s.parts.is_empty()}) }
     }
 
     pub fn set_preview(&self, picture: SecureBuf) {
@@ -119,6 +325,8 @@ impl Hub {
         self.set_preview(SecureBuf::new());
         let mut s = self.snap.lock().unwrap();
         s.json = SecureBuf::new();
+        s.rows = SecureBuf::new();
+        s.index.clear();
         s.pictures.clear();
         s.version += 1;
         self.cv.notify_all();
@@ -134,7 +342,7 @@ pub struct Tailnet {
     pub user: u64,
 }
 
-fn tailscale_exe() -> String {
+pub fn tailscale_exe() -> String {
     let installed = r"C:\Program Files\Tailscale\tailscale.exe";
     if std::path::Path::new(installed).is_file() { installed.into() } else { "tailscale".into() }
 }
@@ -211,7 +419,7 @@ fn in_home(ip: IpAddr) -> bool {
 }
 
 /// Test builds in a test run stay on this PC.
-fn testing() -> bool {
+pub fn testing() -> bool {
     cfg!(feature = "trace") && std::env::var_os("QWKCHAT_TEST").is_some()
 }
 
@@ -234,7 +442,7 @@ fn same_user(ip: IpAddr, user: u64) -> bool {
     tailscale(&["whois", "--json", &ip.to_string()]).is_some_and(|v| v["UserProfile"]["ID"].as_u64() == Some(user) && user != 0)
 }
 
-fn random_hex(n: usize) -> String {
+pub fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     getrandom::fill(&mut b).expect("random");
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -349,14 +557,16 @@ enum Via {
 }
 
 struct Shared {
-    hub: Arc<Hub>,
     guests: Arc<Guests>,
     net: Tailnet,
     port: u16,
     via: Via,
     own_devices: AtomicBool,
     auth: Mutex<Auth>,
-    cmd: Box<dyn Fn(Command) + Send + Sync>,
+    /// the seats of those that are signed in, by token
+    devices: Mutex<HashMap<String, Arc<Device>>>,
+    /// (the seat it's for, and what)
+    cmd: Box<dyn Fn(u32, Command) + Send + Sync>,
     stop: AtomicBool,
     conns: AtomicUsize,
 }
@@ -366,6 +576,8 @@ pub struct Remote {
     pub url: String,
     /// the certificate's fingerprint (https on the home network)
     pub print: String,
+    /// where it listens
+    at: Option<SocketAddr>,
     /// the accept loop; joined by stop(), so the port is free again when it returns
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -373,7 +585,7 @@ pub struct Remote {
 impl Remote {
     /// Serve the open chat: with `https`, through Tailscale Serve at `https://<this PC>.ts.net/qchat/`
     /// (listening on 127.0.0.1 only); otherwise at `http://<this PC>:<port>/` on the tailnet address only.
-    pub fn start(net: Tailnet, port: u16, own_devices: bool, https: bool, secret: Secret, hub: Arc<Hub>, guests: Arc<Guests>, cmd: Box<dyn Fn(Command) + Send + Sync>) -> Result<Remote, String> {
+    pub fn start(net: Tailnet, port: u16, own_devices: bool, https: bool, secret: Secret, guests: Arc<Guests>, cmd: Box<dyn Fn(u32, Command) + Send + Sync>) -> Result<Remote, String> {
         if https && net.dns.is_empty() {
             return Err("HTTPS needs MagicDNS (this PC has no .ts.net name). Turn MagicDNS on in Tailscale's admin console, or use plain http.".into());
         }
@@ -385,7 +597,6 @@ impl Remote {
                 format!("Couldn't listen on {ip}:{port} ({e}).")
             }
         })?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let url = if https {
             serve_on(port).map_err(|e| format!("Tailscale Serve refused ({e}). HTTPS certificates must be on for your tailnet (admin console › DNS › HTTPS Certificates), or use plain http."))?;
             format!("https://{}{SERVE_PATH}/", net.dns)
@@ -393,11 +604,11 @@ impl Remote {
             format!("http://{}:{port}/", if net.dns.is_empty() { net.ip.to_string() } else { net.dns.clone() })
         };
         let via = if https { Via::Serve } else { Via::Tailnet };
-        Ok(Self::run(listener, net, port, via, None, own_devices, secret, hub, guests, cmd, url, String::new()))
+        Ok(Self::run(listener, net, port, via, None, own_devices, secret, guests, cmd, url, String::new()))
     }
 
     /// Serve the open chat on this PC's home-network address.
-    pub fn start_lan(port: u16, https: bool, secret: Secret, hub: Arc<Hub>, guests: Arc<Guests>, cmd: Box<dyn Fn(Command) + Send + Sync>) -> Result<Remote, String> {
+    pub fn start_lan(port: u16, https: bool, secret: Secret, guests: Arc<Guests>, cmd: Box<dyn Fn(u32, Command) + Send + Sync>) -> Result<Remote, String> {
         let ip = lan_ip().ok_or("This PC has no address on a home network right now (it isn't connected, or only through a VPN).")?;
         let name = std::env::var("COMPUTERNAME").unwrap_or_default().to_lowercase();
         let (tls, print) = if https {
@@ -409,30 +620,32 @@ impl Remote {
         let listener = TcpListener::bind(SocketAddr::new(ip, port)).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse { format!("Port {port} is already in use, most likely by another QwkChat window. Turn it off there (or close that window) first.") } else { format!("Couldn't listen on {ip}:{port} ({e}).") }
         })?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let url = format!("{}://{ip}:{port}/", if https { "https" } else { "http" });
         // (the PC's own name counts as its address too)
-        Ok(Self::run(listener, Tailnet { ip, dns: name, user: 0 }, port, Via::Lan { https }, tls, false, secret, hub, guests, cmd, url, print))
+        Ok(Self::run(listener, Tailnet { ip, dns: name, user: 0 }, port, Via::Lan { https }, tls, false, secret, guests, cmd, url, print))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(listener: TcpListener, net: Tailnet, port: u16, via: Via, tls: Option<Arc<rustls::ServerConfig>>, own_devices: bool, secret: Secret, hub: Arc<Hub>, guests: Arc<Guests>, cmd: Box<dyn Fn(Command) + Send + Sync>, url: String, print: String) -> Remote {
+    fn run(listener: TcpListener, net: Tailnet, port: u16, via: Via, tls: Option<Arc<rustls::ServerConfig>>, own_devices: bool, secret: Secret, guests: Arc<Guests>, cmd: Box<dyn Fn(u32, Command) + Send + Sync>, url: String, print: String) -> Remote {
         let shared = Arc::new(Shared {
-            hub,
             guests,
             net,
             port,
             via,
             own_devices: AtomicBool::new(own_devices),
             auth: Mutex::new(Auth::new(secret)),
+            devices: Mutex::default(),
             cmd,
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
         });
         let sh = shared.clone();
+        let at = listener.local_addr().ok();
         let thread = std::thread::spawn(move || {
             while !sh.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
+                    // (stop() knocks to be let go)
+                    Ok(_) if sh.stop.load(Ordering::SeqCst) => {}
                     Ok((stream, peer)) => {
                         // behind Serve only tailscaled (on this PC) connects; directly, only tailnet devices, or ones
                         // on the home network
@@ -471,12 +684,11 @@ impl Remote {
                             sh2.conns.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(120)),
-                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
                 }
             }
         });
-        Remote { shared, url, print, thread: Mutex::new(Some(thread)) }
+        Remote { shared, url, print, at, thread: Mutex::new(Some(thread)) }
     }
 
     /// Who may pair: devices signed in as the PC's Tailscale user only, or any device on the tailnet. Narrowing
@@ -485,6 +697,15 @@ impl Remote {
         let was = self.shared.own_devices.swap(on, Ordering::SeqCst);
         if on && !was {
             self.shared.auth.lock().unwrap().tokens.clear();
+            self.dismiss();
+        }
+    }
+
+    /// Nobody is signed in anymore: their seats end.
+    fn dismiss(&self) {
+        let l: Vec<Arc<Device>> = self.shared.devices.lock().unwrap().drain().map(|d| d.1).collect();
+        if !l.is_empty() {
+            let _ = slint::invoke_from_event_loop(move || l.iter().for_each(|d| d.leave()));
         }
     }
 
@@ -511,6 +732,7 @@ impl Remote {
     /// Switch between a random and the user's own code. Every paired device must pair again.
     pub fn set_secret(&self, secret: Secret) {
         *self.shared.auth.lock().unwrap() = Auth::new(secret);
+        self.dismiss();
     }
 
     /// Stop listening and forget every pairing.
@@ -518,8 +740,16 @@ impl Remote {
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.auth.lock().unwrap().tokens.clear();
-        self.shared.hub.cv.notify_all();
+        for d in self.shared.devices.lock().unwrap().values() {
+            if let Some((_, h)) = d.at() {
+                h.moved();
+            }
+        }
+        self.dismiss();
         let Some(t) = self.thread.lock().unwrap().take() else { return };
+        if let Some(at) = self.at {
+            let _ = std::net::TcpStream::connect_timeout(&at, Duration::from_secs(2));
+        }
         let _ = t.join();
         if self.shared.via == Via::Serve {
             serve_off();
@@ -535,13 +765,13 @@ impl Drop for Remote {
 
 // ---- HTTP -----------------------------------------------------------------------------------------------------
 
-struct Request {
-    method: String,
-    path: String,
+pub struct Request {
+    pub method: String,
+    pub path: String,
     query: String,
-    host: String,
-    cookie: String,
-    xqc: bool,
+    pub host: String,
+    pub cookie: String,
+    pub xqc: bool,
     /// "bytes=0-1": phones ask for sound in pieces
     range: String,
     /// set by Tailscale Serve: the tailnet device the request really comes from
@@ -549,7 +779,7 @@ struct Request {
     /// what a file says it is, and its name
     kind: String,
     name: String,
-    body: SecureBuf,
+    pub body: SecureBuf,
 }
 
 /// "a%20b" → "a b"
@@ -566,11 +796,11 @@ fn unescape(v: &str) -> String {
 }
 
 /// A connection, plain or encrypted (its timeouts are set before it gets here).
-trait Conn: Read + Write {}
+pub trait Conn: Read + Write {}
 impl<T: Read + Write> Conn for T {}
 
-/// (`known`: is this cookie a paired phone's?)
-fn read_request(s: &mut dyn Conn, known: &dyn Fn(&str) -> bool) -> Option<Request> {
+/// (`limit`: how large what comes with it may be, by path and cookie)
+pub fn read_request(s: &mut dyn Conn, limit: &dyn Fn(&str, &str) -> usize) -> Option<Request> {
     let mut buf = SecureBuf::with_capacity(8192);
     let end = loop {
         let spare = buf.spare(4096);
@@ -609,12 +839,7 @@ fn read_request(s: &mut dyn Conn, known: &dyn Fn(&str) -> bool) -> Option<Reques
             _ => {}
         }
     }
-    let limit = match path.as_str() {
-        "/api/attach" if known(&cookie) => MAX_VIDEO,
-        "/api/attach" | "/api/hear" => MAX_ATTACH,
-        _ => 256 * 1024,
-    };
-    if len > limit {
+    if len > limit(&path, &cookie) {
         return None;
     }
     let mut body = SecureBuf::with_capacity(len.max(1));
@@ -634,7 +859,7 @@ fn read_request(s: &mut dyn Conn, known: &dyn Fn(&str) -> bool) -> Option<Reques
     Some(Request { method, path, query, host, cookie, xqc, range, forwarded_for, kind, name, body })
 }
 
-fn respond(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: &[u8]) {
+pub fn respond(s: &mut dyn Conn, code: u16, ctype: &str, extra: &str, body: &[u8]) {
     let reason = match code {
         200 => "OK",
         204 => "No Content",
@@ -683,9 +908,25 @@ fn token_of(cookie: &str) -> Option<&str> {
     cookie.split(';').find_map(|c| c.trim().strip_prefix("qc="))
 }
 
+/// The page's own files: type and content. (The same for everyone, and nothing of the user's in them.)
+pub fn file(path: &str, base: &str) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>)> {
+    Some(match path {
+        "/" => ("text/html; charset=utf-8", PAGE.replace("%BASE%", base).into_bytes().into()),
+        "/app.js" => ("text/javascript; charset=utf-8", SCRIPT.as_bytes().into()),
+        "/app.css" => ("text/css; charset=utf-8", STYLE.as_bytes().into()),
+        "/app.webmanifest" => ("application/manifest+json", MANIFEST.as_bytes().into()),
+        "/icon.png" => ("image/png", (*ICON.lock().unwrap()).into()),
+        _ => return None,
+    })
+}
+
 fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
     let known = |cookie: &str| token_of(cookie).is_some_and(|t| sh.auth.lock().unwrap().tokens.iter().any(|k| k.0 == t));
-    let req = read_request(s, &known)?;
+    let req = read_request(s, &|path, cookie| match path {
+        "/api/attach" if known(cookie) => MAX_VIDEO,
+        "/api/attach" | "/api/hear" => MAX_ATTACH,
+        _ => 256 * 1024,
+    })?;
     if !host_ok(sh, &req.host) {
         respond(s, 403, "text/plain", "", b"Use the address QwkChat shows.");
         return Some(());
@@ -703,31 +944,13 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
         peer
     };
     // static files need no pairing (they hold nothing)
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
-            // every link in the page is relative to <base>: /qchat/ behind Serve (also when opened as /qchat)
-            let base = if sh.via == Via::Serve { format!("{SERVE_PATH}/") } else { "/".to_string() };
-            let page = PAGE.replace("%BASE%", &base);
-            respond(s, 200, "text/html; charset=utf-8", "", page.as_bytes());
+    if req.method == "GET" {
+        // every link in the page is relative to <base>: /qchat/ behind Serve (also when opened as /qchat)
+        let base = if sh.via == Via::Serve { format!("{SERVE_PATH}/") } else { "/".to_string() };
+        if let Some((kind, body)) = file(&req.path, &base) {
+            respond(s, 200, kind, "", &body);
             return Some(());
         }
-        ("GET", "/app.js") => {
-            respond(s, 200, "text/javascript; charset=utf-8", "", SCRIPT.as_bytes());
-            return Some(());
-        }
-        ("GET", "/app.css") => {
-            respond(s, 200, "text/css; charset=utf-8", "", STYLE.as_bytes());
-            return Some(());
-        }
-        ("GET", "/app.webmanifest") => {
-            respond(s, 200, "application/manifest+json", "", MANIFEST.as_bytes());
-            return Some(());
-        }
-        ("GET", "/icon.png") => {
-            respond(s, 200, "image/png", "", *ICON.lock().unwrap());
-            return Some(());
-        }
-        _ => {}
     }
     if req.method == "POST" && !req.xqc {
         respond(s, 403, "text/plain", "", b"");
@@ -739,47 +962,75 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
     if (req.method.as_str(), req.path.as_str()) == ("POST", "/api/guest") {
         return let_guest_in(sh, s, &req, peer);
     }
+    // what this device can do to get in: a code, coming in as a guest, straight in, the password
+    let ways = || {
+        let guests = sh.guests.on();
+        let off = matches!(sh.auth.lock().unwrap().secret, Secret::Off);
+        // (a device in the user's own Tailscale account is theirs, guest mode or not)
+        let open = off && (!guests || my_account(sh, peer));
+        serde_json::json!({"pair": true, "code": !off, "guest": guests, "open": open, "password": guests && password_ok(sh)}).to_string()
+    };
+    if (req.method.as_str(), req.path.as_str()) == ("GET", "/api/ways") {
+        respond(s, 200, "application/json", "", ways().as_bytes());
+        return Some(());
+    }
     let authed = known(&req.cookie);
     if !authed {
         if let Some(t) = token_of(&req.cookie).filter(|t| sh.guests.knows(t)) {
-            return guest(sh, s, &req, t);
+            return guest(&sh.guests, &|| sh.stop.load(Ordering::SeqCst), s, &req, t);
         }
-        // what the page can offer: a code, coming in as a guest, straight in, the password
-        let guests = sh.guests.on();
-        let open = matches!(sh.auth.lock().unwrap().secret, Secret::Off);
-        let v = serde_json::json!({"pair": true, "code": !open, "guest": guests, "open": open && !guests, "password": guests && password_ok(sh)});
-        respond(s, 401, "application/json", "", v.to_string().as_bytes());
+        respond(s, 401, "application/json", "", ways().as_bytes());
         return Some(());
     }
     let json = |req: &Request| serde_json::from_slice::<Value>(req.body.as_bytes()).unwrap_or(Value::Null);
     let own = token_of(&req.cookie).is_some_and(|t| sh.auth.lock().unwrap().tokens.iter().any(|k| k.0 == t && k.1));
+    let token = token_of(&req.cookie).unwrap_or("").to_string();
+    let device = sh.devices.lock().unwrap().entry(token).or_insert_with(|| Device::new(own)).clone();
+    if device.at().is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (sh.cmd)(0, Command::Sit(device.clone(), tx));
+        let _ = rx.recv_timeout(Duration::from_secs(20));
+    }
+    let Some((seat, hub)) = device.at() else {
+        respond(s, 503, "application/json", "", b"{\"error\":\"The PC didn't answer.\"}");
+        return Some(());
+    };
+    hub.touch();
+    let cmd = |c: Command| (sh.cmd)(seat, c);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => {
             let since: u64 = param(&req.query, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
             let until = Instant::now() + Duration::from_secs(20);
-            let mut snap = sh.hub.snap.lock().unwrap();
-            while snap.version <= since && !sh.stop.load(Ordering::SeqCst) {
+            let there;
+            let mut snap = hub.snap.lock().unwrap();
+            let here = |h: &Arc<Hub>| device.at().is_some_and(|n| Arc::ptr_eq(&n.1, h));
+            while snap.version <= since && !sh.stop.load(Ordering::SeqCst) && here(&hub) {
                 let left = until.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
                 }
-                snap = sh.hub.cv.wait_timeout(snap, left).unwrap().0;
+                snap = hub.cv.wait_timeout(snap, left).unwrap().0;
+            }
+            hub.touch();
+            there = device.at();
+            // (it went to another chat's seat: that one's state is the answer)
+            if let Some((_, h)) = there.as_ref().filter(|n| !Arc::ptr_eq(&n.1, &hub)) {
+                drop(snap);
+                h.touch();
+                snap = h.snap.lock().unwrap();
             }
             if sh.stop.load(Ordering::SeqCst) {
                 drop(snap);
                 respond(s, 401, "application/json", "", b"{\"pair\":true}");
                 return Some(());
             }
-            let mut body = SecureBuf::with_capacity(snap.json.len() + 32);
-            body.extend(format!("{{\"version\":{},\"own\":{own},\"chat\":", snap.version).as_bytes());
-            body.extend(if snap.json.is_empty() { b"null" } else { snap.json.as_bytes() });
-            body.push(b'}');
+            let body = snap.page(since, param(&req.query, "chat").unwrap_or(""), own);
             drop(snap);
             respond(s, 200, "application/json", "", body.as_bytes());
         }
         ("GET", "/api/img") => {
             let id = param(&req.query, "id").unwrap_or("");
-            let snap = sh.hub.snap.lock().unwrap();
+            let snap = hub.snap.lock().unwrap();
             match snap.pictures.iter().find(|p| p.0 == id) {
                 Some((_, mime, data)) => {
                     let mut body = SecureBuf::with_capacity(data.len());
@@ -803,26 +1054,26 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
         ("POST", "/api/send") => {
             let v = json(&req);
             let text = v["text"].as_str().unwrap_or("").to_string();
-            (sh.cmd)(Command::Send(text, v["replace"].as_u64().map(|n| n as usize)));
+            cmd(Command::Send(text, v["replace"].as_u64().map(|n| n as usize)));
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/new") => {
-            (sh.cmd)(Command::New);
+            cmd(Command::New);
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/again") => {
             if let Some(n) = json(&req)["n"].as_u64() {
-                (sh.cmd)(Command::Again(n as usize));
+                cmd(Command::Again(n as usize));
             }
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/listen") => {
-            (sh.cmd)(Command::Listen(json(&req)["n"].as_u64().map(|n| n as usize)));
+            cmd(Command::Listen(json(&req)["n"].as_u64().map(|n| n as usize)));
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/hear") => {
             let (tx, rx) = std::sync::mpsc::channel();
-            (sh.cmd)(Command::Hear(req.body, tx));
+            cmd(Command::Hear(req.body, tx));
             // (the first time the recognition model is loaded for it)
             let mut out = SecureBuf::with_capacity(4096);
             let code = match rx.recv_timeout(Duration::from_secs(90)) {
@@ -842,7 +1093,7 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
             respond(s, code, "application/json", "", out.as_bytes());
         }
         ("GET", "/api/preview") => {
-            let p = sh.hub.preview.lock().unwrap().clone();
+            let p = hub.preview.lock().unwrap().clone();
             let mime = if p.as_bytes().starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
             respond(s, if p.is_empty() { 404 } else { 200 }, mime, "", p.as_bytes());
         }
@@ -857,14 +1108,14 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
         ("POST", "/api/allow") => {
             let v = json(&req);
             if let (Some(n), Some(yes)) = (v["ask"].as_u64(), v["yes"].as_bool()) {
-                (sh.cmd)(Command::Allow(n, yes));
+                cmd(Command::Allow(n, yes));
             }
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/own") if own => {
             let (tx, rx) = std::sync::mpsc::channel();
-            (sh.cmd)(Command::Own(json(&req), tx));
-            match rx.recv_timeout(Duration::from_secs(15)) {
+            cmd(Command::Own(json(&req), sh.via != Via::Lan { https: false }, tx));
+            match rx.recv_timeout(Duration::from_secs(20)) {
                 Ok(v) => {
                     let mut body = SecureBuf::with_capacity(16 * 1024);
                     let _ = serde_json::to_writer(&mut body, &v);
@@ -873,61 +1124,92 @@ fn handle(sh: &Shared, s: &mut dyn Conn, peer: IpAddr) -> Option<()> {
                 Err(_) => respond(s, 503, "application/json", "", b"{\"error\":\"The PC didn't answer.\"}"),
             }
         }
+        // a reading, for as long as it takes: each piece as its length (4 bytes) and itself (a WAV file)
+        ("GET", "/api/sound") => {
+            let turn = param(&req.query, "turn").and_then(|v| v.parse().ok()).unwrap_or(0);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n").ok()?;
+            let mut i = 0;
+            while let Some(p) = hub.piece(turn, i) {
+                hub.touch();
+                s.write_all(&(p.len() as u32).to_le_bytes()).ok()?;
+                s.write_all(p.as_bytes()).ok()?;
+                s.flush().ok()?;
+                i += 1;
+            }
+        }
+        ("POST", "/api/heard") => {
+            cmd(Command::Heard(json(&req)["turn"].as_u64().unwrap_or(0)));
+            respond(s, 204, "text/plain", "", b"");
+        }
+        ("POST", "/api/queue") => {
+            let v = json(&req);
+            cmd(Command::Queue(v["do"].as_str().unwrap_or("").to_string(), v["id"].as_u64().unwrap_or(0)));
+            respond(s, 204, "text/plain", "", b"");
+        }
         ("POST", "/api/stop") => {
-            (sh.cmd)(Command::Stop);
+            cmd(Command::Stop);
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/compact") => {
-            (sh.cmd)(Command::Compact);
+            cmd(Command::Compact);
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/settings") => {
             let v = json(&req);
             if let Some(t) = v["thinking"].as_str() {
-                (sh.cmd)(Command::Thinking(t.to_string()));
+                cmd(Command::Thinking(t.to_string()));
             }
             if let Some(b) = v["search"].as_bool() {
-                (sh.cmd)(Command::Search(b));
+                cmd(Command::Search(b));
             }
             if let Some(b) = v["create"].as_bool() {
-                (sh.cmd)(Command::Create(b));
+                cmd(Command::Create(b));
+            }
+            if let Some(on) = v["knows_voice"].as_bool() {
+                cmd(Command::KnowsVoice(on));
+            }
+            if let Some(on) = v["aloud"].as_bool() {
+                cmd(Command::Aloud(on));
+            }
+            if let Some(on) = v["talk"].as_bool() {
+                cmd(Command::Talk(on));
             }
             for (key, make) in [("model", Command::Model as fn(String) -> Command), ("agent", Command::Agent), ("voice", Command::Voice)] {
                 if let Some(id) = v[key].as_str().filter(|x| x.len() <= 200) {
-                    (sh.cmd)(make(id.to_string()));
+                    cmd(make(id.to_string()));
                 }
             }
             if let Some(c) = v["compose"].as_str() {
-                (sh.cmd)(Command::Compose(c.to_string()));
+                cmd(Command::Compose(c.to_string()));
             }
             if let (Some(k), Some(on)) = (v["switch"].as_str(), v["on"].as_bool()) {
                 if k.len() <= 64 {
-                    (sh.cmd)(Command::Switch(k.to_string(), on));
+                    cmd(Command::Switch(k.to_string(), on));
                 }
             }
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/attach") => {
             let kind: String = req.kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            (sh.cmd)(Command::Attach(req.body, kind, req.name));
+            cmd(Command::Attach(req.body, kind, req.name));
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/change") => {
             let v = json(&req);
             if let (Some(n), Some(k)) = (v["n"].as_u64(), v["k"].as_u64()) {
-                (sh.cmd)(Command::Change(n as usize, k as usize));
+                cmd(Command::Change(n as usize, k as usize));
             }
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/unclip") => {
             if let Some(n) = json(&req)["n"].as_u64() {
-                (sh.cmd)(Command::RemoveClip(n as usize));
+                cmd(Command::RemoveClip(n as usize));
             }
             respond(s, 204, "text/plain", "", b"");
         }
         ("POST", "/api/unattach") => {
             if let Some(n) = json(&req)["n"].as_u64() {
-                (sh.cmd)(Command::RemoveAttachment(n as usize));
+                cmd(Command::RemoveAttachment(n as usize));
             }
             respond(s, 204, "text/plain", "", b"");
         }
@@ -957,7 +1239,9 @@ fn let_guest_in(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> O
         respond(s, 403, "application/json", "", OTHERS);
         return Some(());
     }
-    if token_of(&req.cookie).is_some_and(|t| sh.guests.knows(t)) {
+    // (also one that has just signed in as the owner: an older request of its page may still ask for this, and a
+    // guest's cookie would take the place of the owner's)
+    if token_of(&req.cookie).is_some_and(|t| sh.guests.knows(t) || sh.auth.lock().unwrap().tokens.iter().any(|k| k.0 == t)) {
         respond(s, 204, "text/plain", "", b"");
         return Some(());
     }
@@ -970,12 +1254,12 @@ fn let_guest_in(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> O
 }
 
 /// What a guest can do: only with the chat of their own (see `guests`).
-fn guest(sh: &Shared, s: &mut dyn Conn, req: &Request, token: &str) -> Option<()> {
+pub fn guest(guests: &Arc<Guests>, stop: &dyn Fn() -> bool, s: &mut dyn Conn, req: &Request, token: &str) -> Option<()> {
     let v = || serde_json::from_slice::<Value>(req.body.as_bytes()).unwrap_or(Value::Null);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/state") => {
             let since: u64 = param(&req.query, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
-            match sh.guests.state(token, since, Duration::from_secs(20), &|| sh.stop.load(Ordering::SeqCst)) {
+            match guests.state(token, since, Duration::from_secs(20), stop) {
                 Some(b) => respond(s, 200, "application/json", "", b.as_bytes()),
                 None => respond(s, 401, "application/json", "", b"{\"pair\":true}"),
             }
@@ -983,16 +1267,16 @@ fn guest(sh: &Shared, s: &mut dyn Conn, req: &Request, token: &str) -> Option<()
         }
         ("POST", "/api/send") => {
             let v = v();
-            sh.guests.send(token, v["text"].as_str().unwrap_or(""), v["replace"].as_u64().map(|n| n as usize));
+            guests.send(token, v["text"].as_str().unwrap_or(""), v["replace"].as_u64().map(|n| n as usize));
         }
-        ("POST", "/api/new") => sh.guests.fresh(token),
-        ("POST", "/api/again") => sh.guests.again(token),
-        ("POST", "/api/stop") => sh.guests.stop(token),
+        ("POST", "/api/new") => guests.fresh(token),
+        ("POST", "/api/again") => guests.again(token),
+        ("POST", "/api/stop") => guests.stop(token),
         ("POST", "/api/settings") => {
             let v = v();
-            sh.guests.pick(token, v["model"].as_str(), v["agent"].as_str());
+            guests.pick(token, v["model"].as_str(), v["agent"].as_str());
         }
-        ("POST", "/api/leave") => sh.guests.drop_one(token),
+        ("POST", "/api/leave") => guests.drop_one(token),
         _ => {
             respond(s, 403, "text/plain", "", b"");
             return Some(());
@@ -1011,7 +1295,13 @@ const OTHERS: &[u8] = b"{\"error\":\"This device isn't signed in to Tailscale as
 /// Is this surely the user's own device? It typed the code or the password, or it's signed in to the same Tailscale
 /// account. (With the code off anyone who can reach the page gets the open chat, but not more.)
 fn own_device(sh: &Shared, peer: IpAddr, typed: bool) -> bool {
-    typed || (!matches!(sh.via, Via::Lan { .. }) && same_user(peer, sh.net.user))
+    typed || my_account(sh, peer)
+}
+
+/// Is it signed in to the Tailscale account this PC is signed in to? (Never true on the home network, where nothing
+/// proves who's asking.)
+fn my_account(sh: &Shared, peer: IpAddr) -> bool {
+    !matches!(sh.via, Via::Lan { .. }) && same_user(peer, sh.net.user)
 }
 
 fn pair(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> Option<()> {
@@ -1041,8 +1331,8 @@ fn pair(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> Option<()
     let ok = if !password.is_empty() {
         guests && password_ok(sh) && crate::vault::Vault::check_password(&crate::vault::vault_dir(), password.as_str())
     } else {
-        // (the code is off: straight in, unless visitors are guests)
-        secret.matches(&code) || (!guests && matches!(secret, Secret::Off))
+        // (the code is off: straight in, but with guest mode only the user's own devices)
+        secret.matches(&code) || (matches!(secret, Secret::Off) && (!guests || my_account(sh, peer)))
     };
     let own = ok && own_device(sh, peer, !matches!(secret, Secret::Off) || !password.is_empty());
     let mut auth = sh.auth.lock().unwrap();
@@ -1073,7 +1363,7 @@ fn pair(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> Option<()
                 }
                 Secret::Fixed { .. } | Secret::Off => None,
             };
-            (sh.cmd)(Command::WrongCodes { secs, new_code });
+            (sh.cmd)(0, Command::WrongCodes { secs, new_code });
         }
         drop(auth);
         drop(turn);
@@ -1082,7 +1372,7 @@ fn pair(sh: &Shared, s: &mut dyn Conn, req: &Request, peer: IpAddr) -> Option<()
     Some(())
 }
 
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -1118,14 +1408,14 @@ mod tests {
 
     fn sh_clone(sh: &Shared) -> Shared {
         Shared {
-            hub: Hub::new(),
             guests: Guests::new(),
             net: Tailnet { ip: sh.net.ip, dns: sh.net.dns.clone(), user: sh.net.user },
             port: sh.port,
             via: sh.via,
             own_devices: AtomicBool::new(true),
             auth: Mutex::new(Auth::new(Secret::Random("123456".into()))),
-            cmd: Box::new(|_| {}),
+            devices: Mutex::default(),
+            cmd: Box::new(|_, _| {}),
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
         }
@@ -1134,14 +1424,14 @@ mod tests {
     #[test]
     fn host_and_cookie_checks() {
         let sh = Shared {
-            hub: Hub::new(),
             guests: Guests::new(),
             net: Tailnet { ip: "100.64.0.10".parse().unwrap(), dns: "my-pc.example.ts.net".into(), user: 1 },
             port: 8765,
             via: Via::Tailnet,
             own_devices: AtomicBool::new(true),
             auth: Mutex::new(Auth::new(Secret::Random("123456".into()))),
-            cmd: Box::new(|_| {}),
+            devices: Mutex::default(),
+            cmd: Box::new(|_, _| {}),
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
         };
@@ -1185,14 +1475,14 @@ mod tests {
         }
         // (an own code, so that each check takes a while)
         let sh = Shared {
-            hub: Hub::new(),
             guests: Guests::new(),
             net: Tailnet { ip: "100.64.0.10".parse().unwrap(), dns: String::new(), user: 1 },
             port: 8765,
             via: Via::Lan { https: true },
             own_devices: AtomicBool::new(false),
             auth: Mutex::new(Auth::new(Secret::fixed(&store_fixed("4829173").unwrap()).unwrap())),
-            cmd: Box::new(|_| {}),
+            devices: Mutex::default(),
+            cmd: Box::new(|_, _| {}),
             stop: AtomicBool::new(false),
             conns: AtomicUsize::new(0),
         };
@@ -1236,14 +1526,14 @@ mod tests {
         let net = || Tailnet { ip: "127.0.0.1".parse().unwrap(), dns: String::new(), user: 1 };
         let port = 18765;
         for _ in 0..4 {
-            let r = Remote::start(net(), port, true, false, Secret::Random(new_code()), Hub::new(), Guests::new(), Box::new(|_| {})).expect("starts");
+            let r = Remote::start(net(), port, true, false, Secret::Random(new_code()), Guests::new(), Box::new(|_, _| {})).expect("starts");
             r.set_own_devices(false);
             r.set_own_devices(true);
             r.stop();
         }
         // a second one on a port in use says why
-        let a = Remote::start(net(), port, true, false, Secret::Random(new_code()), Hub::new(), Guests::new(), Box::new(|_| {})).unwrap();
-        let e = Remote::start(net(), port, true, false, Secret::Random(new_code()), Hub::new(), Guests::new(), Box::new(|_| {})).err().unwrap();
+        let a = Remote::start(net(), port, true, false, Secret::Random(new_code()), Guests::new(), Box::new(|_, _| {})).unwrap();
+        let e = Remote::start(net(), port, true, false, Secret::Random(new_code()), Guests::new(), Box::new(|_, _| {})).err().unwrap();
         assert!(e.contains("another QwkChat window"), "{e}");
         drop(a);
     }

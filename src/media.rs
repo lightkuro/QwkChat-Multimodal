@@ -295,7 +295,7 @@ pub fn add(a: &mut App, src: Src, name: String) {
     }
     let moving = is_video(&src);
     if moving && !video_on(a) {
-        return banner(a, "error", if video::HERE { "Videos are an extension that's off: turn on Video in Settings › Extensions." } else { "This build of QwkChat has no video." });
+        return banner(a, "error", if video::HERE { "Videos are an extension that's off: turn on Video input in Settings › Extensions." } else { "This build of QwkChat has no video." });
     }
     if a.clips.len() >= MOST {
         return banner(a, "error", &format!("At most {MOST} recordings or videos go with one message."));
@@ -305,7 +305,7 @@ pub fn add(a: &mut App, src: Src, name: String) {
     let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
     a.clips.push(Draft { id, name, crop: Crop::new(SecureBuf::new(), RATE, LONGEST, USUAL), sound: false, video: None, frames: Vec::new(), got: (0.0, 0.0), working: Some(cancel.clone()) });
     sync_composer(a);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let long = if moving { video::length(&src) } else { None };
         let r = match (audio::read(&src, RATE, READ, &cancel), long) {
             (Ok(s), _) => Ok((s.pcm, s.rate, true)),
@@ -367,7 +367,7 @@ fn look(a: &mut App, id: u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     d.working = Some(cancel.clone());
     d.frames.clear();
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = video::frames(&src, &video::times(part.0, part.1), &cancel);
         crate::later(move |a| {
             let Some(d) = of(a, id).filter(|d| d.working.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel))) else { return };

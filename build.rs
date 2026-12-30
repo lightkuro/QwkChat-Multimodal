@@ -1,11 +1,4 @@
 fn main() {
-    // the author's own extras need files that aren't in the repository: say so, rather than "couldn't read private/…"
-    for (feature, file) in [("THEATER", "private/theater.rs"), ("IMAGE_APPS", "private/image_apps.rs"), ("LINK_CLIPS", "private/clips.rs")] {
-        if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() && !std::path::Path::new(file).exists() {
-            panic!("the feature {} needs {file}, which isn't part of the public source: build without it", feature.to_lowercase().replace('_', "-"));
-        }
-    }
-
     // (ui/menus holds this app's look for Slint's right-click menus)
     let menus = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("ui").join("menus");
     println!("cargo:rerun-if-changed=ui/menus/menu.slint");

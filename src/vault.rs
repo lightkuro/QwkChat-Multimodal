@@ -646,6 +646,34 @@ impl Vault {
         Ok(Vault { dir: dir.to_path_buf(), mixed, key, protection, spare: protection == Protection::Windows && !v["wrapped"].is_null(), folders: Vec::new(), open: HashMap::new() })
     }
 
+    /// The same chats for another seat (see `seats.rs`), with its locked folders closed.
+    pub fn twin(&self) -> Vault {
+        Vault { dir: self.dir.clone(), mixed: self.mixed, key: self.key.clone(), protection: self.protection, spare: self.spare, folders: self.folders.clone(), open: HashMap::new() }
+    }
+
+    /// …and with the folders that are open here.
+    pub fn twin_open(&self) -> Vault {
+        let mut v = self.twin();
+        v.open = self.open.clone();
+        v
+    }
+
+    /// Another seat changed the folders: read them again. (A folder whose password changed is closed.)
+    pub fn folders_changed(&mut self) {
+        let was = std::mem::take(&mut self.folders);
+        if self.load_folders().is_err() {
+            self.folders = was;
+            return;
+        }
+        let same: Vec<u64> = self.folders.iter().filter(|f| f.locked() && was.iter().any(|w| w.id == f.id && w.lock == f.lock)).map(|f| f.id).collect();
+        for (id, k) in self.open.iter_mut() {
+            if !same.contains(id) {
+                k.zeroize();
+            }
+        }
+        self.open.retain(|id, _| same.contains(id));
+    }
+
     pub fn unlock(dir: &Path, pass: Option<&str>) -> Result<Vault, VaultError> {
         let _claim = Claim::take(dir, Duration::from_secs(10))?;
         let mut vault = Self::open_head(dir, pass)?;
@@ -1392,6 +1420,9 @@ pub fn chat_json(s: &Session) -> SecureBuf {
     if s.create {
         b.extend(b",\"create\":true");
     }
+    if let Some(on) = s.knows_voice {
+        b.extend(format!(",\"knows_voice\":{on}").as_bytes());
+    }
     if s.talk {
         b.extend(b",\"talk\":true");
     }
@@ -1568,6 +1599,7 @@ pub fn chat_from_json(bytes: &[u8]) -> Result<Session, VaultError> {
     s.updated = v["updated"].as_u64().unwrap_or(s.created);
     s.search = v["search"].as_bool().unwrap_or(false);
     s.create = v["create"].as_bool().unwrap_or(false);
+    s.knows_voice = v["knows_voice"].as_bool();
     s.talk = v["talk"].as_bool().unwrap_or(false);
     s.voice = v["voice"].as_str().unwrap_or("").to_string();
     s.voice_model = v["voice_model"].as_str().unwrap_or("").to_string();
@@ -1758,6 +1790,7 @@ mod tests {
         t.clip = Some(Clip::from_wav(wav).unwrap());
         s.messages.push(t);
         s.create = true;
+        s.knows_voice = Some(false);
         s.compose = Compose::Picture;
         s.thinking = Thinking { effort: Effort::High, budget_tokens: Some(500) };
         s.search = true;

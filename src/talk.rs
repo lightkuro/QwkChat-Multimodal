@@ -29,7 +29,7 @@ pub struct LiveRead {
 
 /// Are new replies in this chat spoken by themselves?
 pub fn spoken(a: &App) -> bool {
-    a.session.compose == Compose::Chat && !a.from_phone && (a.session.talk || a.settings.ext.auto_read) && extensions::can_speak(a)
+    a.session.compose == Compose::Chat && (a.session.talk || if a.seat == 0 { a.settings.ext.auto_read } else { a.aloud }) && extensions::can_speak(a)
 }
 
 /// Can the voice model work while the chat's model stays loaded?
@@ -157,7 +157,7 @@ pub fn set_talk(a: &mut App, on: bool) {
 fn warm_up(a: &mut App) {
     let Some(work) = SpeechWork::new(a, &SpeechAsk::default()).filter(|_| side_by_side(a)) else { return };
     extensions::used(a, work.model());
-    std::thread::spawn(move || work.warm_up());
+    crate::seats::spawn(move || work.warm_up());
 }
 
 fn voice_label(a: &App, w: &voices::Who) -> String {
@@ -247,7 +247,7 @@ pub fn toggle_mic(a: &mut App) {
     let (slot, exe, gw) = (a.hearing.clone(), hearing::program(&a.settings), a.gateway);
     // (in a conversation a pause means "your turn"; dictating, people stop to think)
     let hang = if a.session.talk { 1000 } else { 1200 };
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let port = m.as_ref().map_or(Ok(0), |m| hearing::ready(&slot, exe, gw, m));
         let port = match port {
             Ok(p) if !stop.load(Ordering::SeqCst) => p,
@@ -422,7 +422,6 @@ fn heard_sound(a: &mut App, pcm: SecureBuf) {
 }
 
 fn say_sound(a: &mut App) {
-    a.from_phone = false;
     a.said_at = Some(Instant::now());
     // (words and pictures of the message it belongs to stay with it)
     let (text, images) = match a.editing.and_then(|i| a.session.messages.get(i)) {
@@ -442,7 +441,6 @@ fn say_sound(a: &mut App) {
 }
 
 fn say(a: &mut App, text: SecureText) {
-    a.from_phone = false;
     a.said_at = Some(Instant::now());
     if !crate::send(a, text.as_str()) {
         // (it couldn't go now: the words aren't lost)
@@ -488,13 +486,13 @@ pub fn mic_off(a: &mut App) {
 
 /// Keep the recognition model a little longer, in case the microphone comes back on.
 pub fn linger(a: &mut App) {
-    a.hear_timer.start(slint::TimerMode::SingleShot, hearing::LINGER, || {
+    a.hear_timer.start(slint::TimerMode::SingleShot, hearing::LINGER, crate::seats::seated(|| {
         crate::app(|a| {
             if a.mic.is_none() {
                 hearing::close(&a.hearing);
             }
         })
-    });
+    }));
 }
 
 pub fn set_live_voice(a: &mut App, on: bool) {

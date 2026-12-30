@@ -6,9 +6,51 @@ use std::path::PathBuf;
 
 use crate::api::Sampling;
 
+use crate::secure::SecureText;
 use serde_json::{Value, json};
 
-/// How the private search engine (SearXNG in Docker) reaches the internet.
+/// What searches the web.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Engine {
+    /// SearXNG in Docker, which this app starts and stops
+    #[default]
+    Docker,
+    /// a SearXNG the user runs somewhere, by its address
+    Own,
+    /// a search service, with the user's key
+    Key,
+    /// the app itself, with search pages that need no key
+    BuiltIn,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 4] = [Engine::Docker, Engine::Own, Engine::Key, Engine::BuiltIn];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Engine::Docker => "docker",
+            Engine::Own => "searxng",
+            Engine::Key => "key",
+            Engine::BuiltIn => "built-in",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Docker => "Docker",
+            Engine::Own => "My SearXNG",
+            Engine::Key => "Search key",
+            Engine::BuiltIn => "Built-in",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Engine {
+        Engine::ALL.into_iter().find(|e| e.key() == s || e.label() == s).unwrap_or_default()
+    }
+}
+
+/// How searches, and pages the model reads, reach the internet. Tor and My VPN are containers beside SearXNG's, so
+/// only the Docker engine has them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Route {
     /// straight out (or through a VPN you run on the whole PC)
@@ -65,6 +107,8 @@ pub struct Grant {
     pub private: bool,
     /// the fingerprint of its folder when it was turned on: a plugin that changed since is off until turned on again
     pub hash: String,
+    /// who gets its tools: "" nobody, "*" every chat, or an agent's id
+    pub who: String,
 }
 
 /// The optional parts: pictures and speech (offered when QwkTray has a model for them), and code plugins (off
@@ -79,6 +123,8 @@ pub struct Extensions {
     pub image_size: String,
     /// a workflow name in the tray's workflow folder ("" = the tray's default)
     pub image_workflow: String,
+    /// … and for changing pictures ("": the first that takes any)
+    pub edit_workflow: String,
     /// speech with a voice model through QwkTray's gateway (shown only when the tray has one)
     pub voice: bool,
     /// the voice model's id ("" = the tray's default voice)
@@ -117,9 +163,7 @@ pub struct Extensions {
     pub run_secs: u32,
     pub html: bool,
     pub html_net: bool,
-    /// who may look at and change the image apps: "" nobody, "*" every chat, or an agent's id (private builds)
-    pub image_app_help: String,
-    /// theater can be turned on in chats (only in builds that have it)
+    /// theater can be turned on in chats (an experiment)
     pub theater: bool,
     /// the video extension: videos can be attached
     pub video: bool,
@@ -131,7 +175,7 @@ pub struct Extensions {
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { images: true, image_model: String::new(), image_size: "1024x1024".into(), image_workflow: String::new(), voice: true, voice_model: String::new(), voice_name: String::new(), voice_style: String::new(), auto_read: false, model_tools: false, small_tools: true, info_tool: true, live_voice: true, hearing: String::new(), hearing_folder: String::new(), hearing_server: String::new(), barge_in: false, subagents: true, run_code: false, run_tool: false, run_ask: true, run_on_pc: false, run_image: String::new(), run_net: false, run_secs: 30, html: false, html_net: false, image_app_help: String::new(), theater: true, video: false, talk_notes: BTreeMap::new(), plugins: BTreeMap::new() }
+        Self { images: true, image_model: String::new(), image_size: "1024x1024".into(), image_workflow: String::new(), edit_workflow: String::new(), voice: true, voice_model: String::new(), voice_name: String::new(), voice_style: String::new(), auto_read: false, model_tools: false, small_tools: true, info_tool: true, live_voice: true, hearing: String::new(), hearing_folder: String::new(), hearing_server: String::new(), barge_in: false, subagents: true, run_code: false, run_tool: false, run_ask: true, run_on_pc: false, run_image: String::new(), run_net: false, run_secs: 30, html: false, html_net: false, theater: false, video: false, talk_notes: BTreeMap::new(), plugins: BTreeMap::new() }
     }
 }
 
@@ -162,8 +206,18 @@ pub struct Settings {
     /// the model menu's order: ids at its top, and folders (name, ids)
     pub pinned: Vec<String>,
     pub model_folders: Vec<(String, Vec<String>)>,
+    /// shows the settings few people need
+    pub advanced: bool,
+    /// put in front of every system prompt (chats, agents, subagents; not guests), when it's on
+    pub before_on: bool,
+    pub before: String,
     /// built-in or user profiles turned off (by id)
     pub profiles_off: Vec<String>,
+    pub engine: Engine,
+    /// built-in search takes over when the engine can't (never on the Tor and My VPN routes)
+    pub search_fallback: bool,
+    /// the user's own SearXNG (My SearXNG)
+    pub searxng: String,
     pub route: Route,
     /// socks5h://host:port or http://host:port (Proxy route)
     pub proxy: String,
@@ -189,6 +243,9 @@ pub struct Settings {
     /// guest mode: everyone who connects gets a chat of their own, limited to these models and agents
     pub guests: bool,
     pub guest_max: u32,
+    /// guests over the internet: closes after this many hours, and the public port that may still be open (0: none)
+    pub friends_hours: u32,
+    pub friends_left: u16,
     pub guest_models: Vec<String>,
     pub guest_agents: Vec<String>,
     /// also (or only) on the home network's address, always with the pairing code; encrypted with a certificate of
@@ -201,7 +258,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { ext: Extensions::default(), zoom: 0, theme: String::new(), side: true, color: "blue".into(), font: String::new(), mono: String::new(), icon: "purple".into(), preload: false, preload_secs: 60, default_model: String::new(), use_gateway: true, models: BTreeMap::new(), pinned: Vec::new(), model_folders: Vec::new(), profiles_off: Vec::new(), route: Route::Direct, proxy: String::new(), wireguard: String::new(), search_port: 8888, remote: false, remote_port: 8765, remote_own_devices: true, remote_chats: false, remote_use_own_code: false, remote_own_code: String::new(), remote_own_code_weak: false, remote_no_code: false, guests: false, guest_max: 3, guest_models: Vec::new(), guest_agents: Vec::new(), lan: false, lan_https: false, remote_https: true }
+        Self { ext: Extensions::default(), zoom: 0, theme: String::new(), side: true, color: "blue".into(), font: String::new(), mono: String::new(), icon: "purple".into(), preload: false, preload_secs: 60, default_model: String::new(), use_gateway: true, models: BTreeMap::new(), pinned: Vec::new(), model_folders: Vec::new(), advanced: false, before_on: false, before: String::new(), profiles_off: Vec::new(), engine: Engine::Docker, search_fallback: true, searxng: String::new(), route: Route::Direct, proxy: String::new(), wireguard: String::new(), search_port: 8888, remote: false, remote_port: 8765, remote_own_devices: true, remote_chats: true, remote_use_own_code: false, remote_own_code: String::new(), remote_own_code_weak: false, remote_no_code: false, guests: false, guest_max: 3, friends_hours: 8, friends_left: 0, guest_models: Vec::new(), guest_agents: Vec::new(), lan: false, lan_https: false, remote_https: true }
     }
 }
 
@@ -252,7 +309,7 @@ impl Settings {
             .as_object()
             .into_iter()
             .flatten()
-            .map(|(k, g)| (k.clone(), Grant { on: g["on"].as_bool().unwrap_or(false), private: g["private"].as_bool().unwrap_or(false), hash: g["hash"].as_str().unwrap_or("").to_string() }))
+            .map(|(k, g)| (k.clone(), Grant { on: g["on"].as_bool().unwrap_or(false), private: g["private"].as_bool().unwrap_or(false), hash: g["hash"].as_str().unwrap_or("").to_string(), who: g["who"].as_str().unwrap_or("").to_string() }))
             .collect();
         let ext = Extensions {
             // (new keys: the old "images" and "voice" were off unless turned on)
@@ -260,6 +317,7 @@ impl Settings {
             image_size: e["image_size"].as_str().filter(|x| x.split_once('x').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())).unwrap_or(&de.image_size).to_string(),
             image_model: e["image_model"].as_str().unwrap_or("").to_string(),
             image_workflow: e["image_workflow"].as_str().unwrap_or("").to_string(),
+            edit_workflow: e["edit_workflow"].as_str().unwrap_or("").to_string(),
             voice: e["speech"].as_bool().unwrap_or(true),
             voice_model: e["voice_model"].as_str().unwrap_or("").to_string(),
             voice_name: e["voice_name"].as_str().unwrap_or("").to_string(),
@@ -273,8 +331,7 @@ impl Settings {
             hearing_folder: e["hearing_folder"].as_str().unwrap_or("").to_string(),
             hearing_server: e["hearing_server"].as_str().unwrap_or("").to_string(),
             barge_in: e["barge_in"].as_bool().unwrap_or(false),
-            image_app_help: e["image_app_help"].as_str().unwrap_or("").to_string(),
-            theater: e["theater"].as_bool().unwrap_or(true),
+            theater: e["theater"].as_bool().unwrap_or(false),
             video: e["video"].as_bool().unwrap_or(false),
             talk_notes: e["talk_notes"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
             subagents: e["subagents"].as_bool().unwrap_or(true),
@@ -307,7 +364,13 @@ impl Settings {
             pinned: words(&m["pinned"]),
             model_folders: m["folders"].as_array().into_iter().flatten().filter_map(|f| Some((f["name"].as_str()?.to_string(), words(&f["models"])))).collect(),
             models,
+            advanced: v["display"]["advanced"].as_bool().unwrap_or(false),
+            before_on: m["before_each"]["on"].as_bool().unwrap_or(false),
+            before: m["before_each"]["text"].as_str().unwrap_or("").to_string(),
             profiles_off: m["profiles_off"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+            engine: Engine::from_key(s["engine"].as_str().unwrap_or("")),
+            search_fallback: s["fallback"].as_bool().unwrap_or(true),
+            searxng: s["address"].as_str().unwrap_or("").to_string(),
             route: Route::from_key(s["route"].as_str().unwrap_or("")),
             proxy: s["proxy"].as_str().unwrap_or("").to_string(),
             wireguard: s["wireguard"].as_str().unwrap_or("").to_string(),
@@ -315,13 +378,15 @@ impl Settings {
             remote: r["enabled"].as_bool().unwrap_or(false),
             remote_port: port(&r["port"], d.remote_port),
             remote_own_devices: r["own_devices_only"].as_bool().unwrap_or(true),
-            remote_chats: r["saved_chats"].as_bool().unwrap_or(false),
+            remote_chats: r["list_chats"].as_bool().unwrap_or(true),
             remote_use_own_code: r["code"].as_str() == Some("own"),
             remote_own_code: r["own_code_hash"].as_str().unwrap_or("").to_string(),
             remote_own_code_weak: r["own_code_weak"].as_bool().unwrap_or(false),
             remote_no_code: r["code"].as_str() == Some("none"),
             guests: r["guests"]["on"].as_bool().unwrap_or(false),
             guest_max: r["guests"]["max"].as_u64().unwrap_or(3).clamp(1, 10) as u32,
+            friends_hours: r["guests"]["internet_hours"].as_u64().filter(|h| [1, 8, 24].contains(h)).unwrap_or(8) as u32,
+            friends_left: r["guests"]["internet_port"].as_u64().unwrap_or(0) as u16,
             guest_models: words(&r["guests"]["models"]),
             guest_agents: words(&r["guests"]["agents"]),
             remote_https: r["https"].as_bool().unwrap_or(true),
@@ -337,20 +402,34 @@ impl Settings {
             .filter(|(_, o)| **o != ModelOptions::default())
             .map(|(id, o)| (id.clone(), json!({"switches": o.switches, "sampling": o.sampling.to_json()})))
             .collect();
-        let plugins: serde_json::Map<String, Value> = self.ext.plugins.iter().map(|(k, g)| (k.clone(), json!({"on": g.on, "private": g.private, "hash": g.hash}))).collect();
+        let plugins: serde_json::Map<String, Value> = self.ext.plugins.iter().map(|(k, g)| (k.clone(), json!({"on": g.on, "private": g.private, "hash": g.hash, "who": g.who}))).collect();
         let e = &self.ext;
         json!({
-            "display": {"zoom": self.zoom, "theme": if self.theme.is_empty() { "windows" } else { &self.theme }, "chat_list": self.side, "color": self.color, "font": self.font, "code_font": self.mono, "icon": self.icon},
-            "extensions": {"pictures": e.images, "image_model": e.image_model, "image_size": e.image_size, "image_workflow": e.image_workflow, "speech": e.voice,
+            "display": {"zoom": self.zoom, "theme": if self.theme.is_empty() { "windows" } else { &self.theme }, "chat_list": self.side, "advanced": self.advanced, "color": self.color, "font": self.font, "code_font": self.mono, "icon": self.icon},
+            "extensions": {"pictures": e.images, "image_model": e.image_model, "image_size": e.image_size, "image_workflow": e.image_workflow, "edit_workflow": e.edit_workflow, "speech": e.voice,
                 "voice_model": e.voice_model, "voice_name": e.voice_name, "voice_style": e.voice_style, "model_tools": e.model_tools, "small_tools": e.small_tools, "info_tool": e.info_tool, "live_voice": e.live_voice,
-                "hearing": e.hearing, "hearing_folder": e.hearing_folder, "hearing_server": e.hearing_server, "barge_in": e.barge_in, "image_app_help": e.image_app_help, "theater": e.theater, "video": e.video, "talk_notes": e.talk_notes, "subagents": e.subagents, "run": {"on": e.run_code, "model": e.run_tool, "ask": e.run_ask, "where": if e.run_on_pc { "pc" } else { "container" }, "image": e.run_image, "internet": e.run_net, "seconds": e.run_secs}, "html": {"on": e.html, "internet": e.html_net}, "auto_read": e.auto_read, "plugins": plugins},
-            "models": {"pinned": self.pinned, "folders": self.model_folders.iter().map(|(n, ids)| json!({"name": n, "models": ids})).collect::<Vec<_>>(), "default": self.default_model, "use_gateway": self.use_gateway, "options": options, "profiles_off": self.profiles_off, "preload": self.preload, "preload_seconds": self.preload_secs},
-            "search": {"route": self.route.key(), "proxy": self.proxy, "wireguard": self.wireguard, "port": self.search_port},
-            "remote": {"enabled": self.remote, "port": self.remote_port, "own_devices_only": self.remote_own_devices, "saved_chats": self.remote_chats,
+                "hearing": e.hearing, "hearing_folder": e.hearing_folder, "hearing_server": e.hearing_server, "barge_in": e.barge_in, "theater": e.theater, "video": e.video, "talk_notes": e.talk_notes, "subagents": e.subagents, "run": {"on": e.run_code, "model": e.run_tool, "ask": e.run_ask, "where": if e.run_on_pc { "pc" } else { "container" }, "image": e.run_image, "internet": e.run_net, "seconds": e.run_secs}, "html": {"on": e.html, "internet": e.html_net}, "auto_read": e.auto_read, "plugins": plugins},
+            "models": {"pinned": self.pinned, "folders": self.model_folders.iter().map(|(n, ids)| json!({"name": n, "models": ids})).collect::<Vec<_>>(), "default": self.default_model, "use_gateway": self.use_gateway, "options": options, "before_each": {"on": self.before_on, "text": self.before}, "profiles_off": self.profiles_off, "preload": self.preload, "preload_seconds": self.preload_secs},
+            "search": {"engine": self.engine.key(), "fallback": self.search_fallback, "address": self.searxng, "route": self.route.key(), "proxy": self.proxy, "wireguard": self.wireguard, "port": self.search_port},
+            "remote": {"enabled": self.remote, "port": self.remote_port, "own_devices_only": self.remote_own_devices, "list_chats": self.remote_chats,
                 "code": if self.remote_no_code { "none" } else if self.remote_use_own_code { "own" } else { "random" }, "own_code_hash": self.remote_own_code,
                 "own_code_weak": self.remote_own_code_weak, "https": self.remote_https, "lan": self.lan, "lan_https": self.lan_https,
-                "guests": {"on": self.guests, "max": self.guest_max, "models": self.guest_models, "agents": self.guest_agents}},
+                "guests": {"on": self.guests, "max": self.guest_max, "internet_hours": self.friends_hours, "internet_port": self.friends_left, "models": self.guest_models, "agents": self.guest_agents}},
         })
+    }
+
+    /// A system prompt with the user's own text for every one in front of it.
+    pub fn lead(&self, prompt: &SecureText) -> SecureText {
+        let own = self.before.trim();
+        if !self.before_on || own.is_empty() {
+            return prompt.clone();
+        }
+        let mut t = SecureText::from_str(own);
+        if !prompt.is_empty() {
+            t.push_str("\n\n");
+            t.push_str(prompt.as_str());
+        }
+        t
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -358,7 +437,9 @@ impl Settings {
         let text = serde_json::to_string_pretty(&self.to_json()).unwrap();
         let tmp = path().with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path()).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, path()).map_err(|e| e.to_string())?;
+        crate::seats::settings_saved(self);
+        Ok(())
     }
 }
 
@@ -383,14 +464,16 @@ mod tests {
         assert_eq!(Settings::from_json(&Value::Null), Settings::default());
         let mut models = BTreeMap::new();
         models.insert("llama:gemma4-12b".to_string(), ModelOptions { switches: [("conversational_mode".to_string(), true)].into(), sampling: Sampling { temperature: Some(0.8), ..Sampling::default() } });
-        let s = Settings { zoom: 125, theme: "dark".into(), side: false, color: "mint".into(), font: "Georgia".into(), mono: "Paper Mono".into(), icon: "orchid".into(), preload: true, preload_secs: 120, guests: true, guest_max: 5, guest_models: vec!["a".into()], guest_agents: vec!["b".into()], lan: true, lan_https: true, default_model: "llama:gemma4-12b".into(), use_gateway: false, models, profiles_off: vec!["nemotron".into()], route: Route::Tor, proxy: "socks5h://10.64.0.1:1080".into(), remote: true, remote_port: 9000, remote_use_own_code: true, remote_own_code: "aa:bb".into(), remote_own_code_weak: true, remote_https: false, ..Settings::default() };
+        let s = Settings { zoom: 125, theme: "dark".into(), side: false, color: "mint".into(), font: "Georgia".into(), mono: "Paper Mono".into(), icon: "orchid".into(), preload: true, preload_secs: 120, guests: true, guest_max: 5, friends_hours: 24, friends_left: 8443, guest_models: vec!["a".into()], guest_agents: vec!["b".into()], lan: true, lan_https: true, default_model: "llama:gemma4-12b".into(), use_gateway: false, models, advanced: true, before_on: true, before: "Answer in Dutch.".into(), profiles_off: vec!["nemotron".into()], engine: Engine::Own, search_fallback: false, searxng: "http://nas:8080".into(), route: Route::Tor, proxy: "socks5h://10.64.0.1:1080".into(), remote: true, remote_port: 9000, remote_use_own_code: true, remote_own_code: "aa:bb".into(), remote_own_code_weak: true, remote_https: false, ..Settings::default() };
+        assert_eq!(s.lead(&SecureText::from_str("Be kind.")).as_str(), "Answer in Dutch.\n\nBe kind.");
+        assert_eq!((s.lead(&SecureText::new()).as_str(), Settings::default().lead(&SecureText::from_str("Be kind.")).as_str()), ("Answer in Dutch.", "Be kind."));
         assert_eq!(Settings::from_json(&s.to_json()), s);
         let mut s = s;
-        s.ext = Extensions { images: false, image_model: "comfyui:quick".into(), image_size: "768x1024".into(), image_workflow: "flux".into(), voice: true, voice_model: "drama-3".into(), voice_name: "narrator".into(), voice_style: "calm".into(), auto_read: true, model_tools: true, small_tools: false, info_tool: false, live_voice: false, hearing: "p.gguf".into(), hearing_folder: "d".into(), hearing_server: "s.exe".into(), barge_in: true, subagents: false, run_code: true, run_tool: true, run_ask: false, run_on_pc: true, run_image: "x".into(), run_net: true, run_secs: 90, html: true, html_net: true, image_app_help: "*".into(), theater: false, video: true, talk_notes: [("talk".to_string(), "Be brief.".to_string())].into(), plugins: [("wc".to_string(), Grant { on: true, private: false, hash: "ab".into() })].into() };
+        s.ext = Extensions { images: false, image_model: "comfyui:quick".into(), image_size: "768x1024".into(), image_workflow: "flux".into(), edit_workflow: "edit".into(), voice: true, voice_model: "drama-3".into(), voice_name: "narrator".into(), voice_style: "calm".into(), auto_read: true, model_tools: true, small_tools: false, info_tool: false, live_voice: false, hearing: "p.gguf".into(), hearing_folder: "d".into(), hearing_server: "s.exe".into(), barge_in: true, subagents: false, run_code: true, run_tool: true, run_ask: false, run_on_pc: true, run_image: "x".into(), run_net: true, run_secs: 90, html: true, html_net: true, theater: true, video: true, talk_notes: [("talk".to_string(), "Be brief.".to_string())].into(), plugins: [("wc".to_string(), Grant { on: true, private: false, hash: "ab".into(), who: "*".into() })].into() };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&json!({"extensions": {"image_size": "big"}})).ext.image_size, "1024x1024");
         // a bad port falls back
         assert_eq!(Settings::from_json(&json!({"search": {"port": 80}})).search_port, 8888);
-        assert_eq!(Route::from_key("My VPN"), Route::Vpn);
+        assert_eq!((Route::from_key("My VPN"), Engine::from_key("Built-in"), Engine::from_key("?")), (Route::Vpn, Engine::BuiltIn, Engine::Docker));
     }
 }

@@ -141,7 +141,7 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
     let user = m.role == Role::User;
     let tool = m.role == Role::Tool;
     let sub = subagents::is_one(m);
-    let app = tool && crate::image_apps::is_tool(&m.tool_name);
+    let app = tool && crate::addons::is_tool(&m.tool_name);
     let run = !sub && m.made.is_some() && (m.tool_name == tools::RUN || app || m.aside.as_deref() == Some("Output"));
     if sub || run {
         let what = m.made.as_ref().map(|t| t.as_str()).unwrap_or("");
@@ -151,7 +151,7 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
             (true, true, _) => format!("{who} is working on it…"),
             (true, false, false) => format!("{who} answered"),
             (true, false, true) => format!("{who} didn't finish"),
-            (false, true, _) if app => "A change to an image app".into(),
+            (false, true, _) if app => "Waiting for you to allow it".into(),
             (false, false, _) if app => m.content.as_str().lines().next().unwrap_or("").trim_end_matches('.').to_string(),
             (false, true, _) => format!("Code · {lang}"),
             (false, false, _) => format!("{} · {lang}", if tool { "The model ran code" } else { "You ran code" }),
