@@ -1,6 +1,6 @@
 [package]
 name = "qwk-chat"
-version = "0.1.0"
+version = "0.1.5"
 edition = "2024"
 description = "QwkChat: a private chat window for the models running on this PC"
 license = "GPL-3.0-only"
@@ -28,6 +28,9 @@ blake2 = "0.10"
 getrandom = "0.3"
 # remote access on the home network over https: TLS, and the certificate this app makes for itself
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# web search and pages without Docker (src/web.rs): addresses, and the certificate authorities to trust
+url = "2.5.9"
+webpki-roots = "1.0"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # formulas in replies: laid out for the window (with KaTeX's fonts built in), and as MathML for the page
 ratex-parser = "0.1.16"
@@ -37,7 +40,7 @@ ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
 pulldown-latex = "0.8"
 serde_json = "1.0.157"
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "raw-window-handle-06", "compat-1-2", "unstable-winit-030"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Time"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Time", "Win32_Globalization"] }
 # Windows' own decoder, for recordings that aren't WAV files (the same crate Slint uses, so no extra download)
 windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 zeroize = "1.8"
@@ -50,17 +53,11 @@ winresource = "0.1.34"
 default = ["video"]
 # the video extension (src/video.rs): stills out of a video, with Windows' own decoder
 video = []
+# (theater is part of every build now; the name stays so that older build commands go on working)
+theater = []
 # `cargo run --features snapshot -- --snapshot dir` renders the window's states to PNGs (no window, no server)
 snapshot = ["dep:png"]
 trace = []
-# The three below are extras of the author's own. Their code is in private/, which isn't in the repository, so they
-# only build where that folder is. A normal build (`cargo build --release`) uses none of them and needs nothing else.
-# private/theater.rs
-theater = []
-# private/image_apps.rs
-image-apps = []
-# private/clips.rs
-link-clips = []
 
 [profile.release]
 opt-level = "s"

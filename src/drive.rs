@@ -35,7 +35,7 @@ pub fn start(a: &mut App) {
                     let _ = std::fs::write(arg, crate::select::report(&ui));
                 }
                 "crop-say" => {
-                    let _ = std::fs::write(arg, serde_json::json!({ "file": b.get_vo_file().as_str(), "from": b.get_crop_from(), "to": b.get_crop_to(), "all": b.get_crop_all(), "name": b.get_vo_name().as_str(), "words": b.get_vo_words().as_str(), "status": b.get_vo_status().as_str(), "error": b.get_vo_error().as_str(), "busy": b.get_vo_busy(), "ready": b.get_vo_links_ready(), "about": b.get_vo_about().as_str() }).to_string());
+                    let _ = std::fs::write(arg, serde_json::json!({ "file": b.get_vo_file().as_str(), "from": b.get_crop_from(), "to": b.get_crop_to(), "all": b.get_crop_all(), "name": b.get_vo_name().as_str(), "words": b.get_vo_words().as_str(), "status": b.get_vo_status().as_str(), "error": b.get_vo_error().as_str(), "busy": b.get_vo_busy(), "link": b.get_vo_link().as_str(), "files": b.get_vo_files(), "about": b.get_vo_about().as_str() }).to_string());
                 }
                 "copy-agent" => b.invoke_copy_agent(arg.into()),
                 "cast" => b.invoke_open_cast(arg.parse().unwrap_or(-1)),
@@ -59,14 +59,33 @@ pub fn start(a: &mut App) {
                     b.invoke_vault_setup(arg.into(), "".into(), "".into());
                 }
                 "guests" => b.invoke_set_guests(on),
+                "friends" => b.invoke_set_friends(on),
+                "friends-new" => b.invoke_new_friends_link(),
                 "guest-max" => b.invoke_set_guest_max(arg.into()),
                 "guest-model" => b.invoke_guest_may(false, two().0.into(), two().1 == "on"),
                 "guest-agent" => b.invoke_guest_may(true, two().0.into(), two().1 == "on"),
                 "code-mode" => b.invoke_set_code_mode(arg.into()),
                 "run" => b.invoke_set_run(two().0.into(), two().1.into()),
                 "run-code" => b.invoke_run_code(two().1.replace("\\n", "\n").into(), two().0.into()),
-                "apps-for" => b.invoke_set_image_apps_for(arg.into()),
-                "make-helper" => b.invoke_make_image_helper(),
+                "addon-who" => b.invoke_set_addon_who(two().0.into(), two().1.into()),
+                "addon-agent" => b.invoke_make_addon_agent(arg.into()),
+                "addon-start" => b.invoke_start_addon(two().0.into(), two().1.parse().unwrap_or(0)),
+                "plugin-on" => {
+                    b.invoke_ask_plugin_on(arg.into());
+                    b.invoke_confirm_plugin_on();
+                }
+                "plugin-off" => b.invoke_set_plugin_off(arg.into()),
+                "plugin-private" => b.invoke_set_plugin_private(two().0.into(), two().1 == "on"),
+                "addons" => {
+                    let l = |m: slint::ModelRc<crate::PickItem>| m.iter().map(|p| format!("{}={}", p.id, p.name)).collect::<Vec<_>>();
+                    let v = serde_json::json!({
+                        "plugins": b.get_plugin_items().iter().map(|p| serde_json::json!({"id": p.id.as_str(), "on": p.on, "tools": p.tools, "who": p.who.as_str(), "can_make": p.can_make, "status": p.status.as_str(), "error": p.error.as_str(), "runs": p.runs.as_str(), "links": l(p.links)})).collect::<Vec<_>>(),
+                        "who": l(b.get_addon_who()), "pictures": l(b.get_picture_links()), "workflows": l(b.get_workflow_links()),
+                        "starters": b.get_workflow_starters().iter().map(|s| format!("{}/{}: {}", s.plugin, s.n, s.title)).collect::<Vec<_>>(),
+                        "ask": b.get_run_ask(), "ask_title": b.get_run_ask_title().as_str(), "ask_note": b.get_run_ask_note().as_str(), "fill": b.get_fill_composer().as_str(), "banner": b.get_banner_text().as_str(),
+                    });
+                    let _ = std::fs::write(arg, v.to_string());
+                }
                 "allow" => b.invoke_allow_run(on),
                 "page" => b.invoke_show_page(arg.into()),
                 "icon" => b.invoke_set_app_icon(arg.into()),
@@ -124,6 +143,12 @@ pub fn start(a: &mut App) {
                 "tab" => {
                     b.set_settings_tab(arg.into());
                     b.set_settings_open(!arg.is_empty());
+                }
+                // Settings' "Find a setting": type, then open the nth it found
+                "find" => b.invoke_find_setting(arg.into()),
+                "find-go" => b.invoke_go_found(arg.parse().unwrap_or(0)),
+                "find-say" => {
+                    let _ = std::fs::write(arg, serde_json::json!({ "found": b.get_found().iter().map(|p| p.name.to_string()).collect::<Vec<_>>(), "tab": b.get_settings_tab().as_str(), "voices": b.get_voices_open(), "agent": b.get_ed_id().as_str(), "name": b.get_found_name().as_str(), "go": b.get_found_go(), "lit": ui.global::<crate::Spine>().get_flash().as_str() }).to_string());
                 }
                 "voices-page" => b.set_voices_open(on),
                 "video" => b.invoke_set_video_on(on),

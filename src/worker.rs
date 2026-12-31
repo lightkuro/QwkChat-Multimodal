@@ -133,7 +133,7 @@ fn run(ask: &Ask, s: &Session, name: &str, args: &serde_json::Value) -> Result<(
         }
         tools::WEB => {
             let set = ask.web.as_ref().ok_or("the web is off")?;
-            search::search(set.search_port, args["query"].as_str().unwrap_or("")).map(|f| (f.text, f.links))
+            search::search(set, args["query"].as_str().unwrap_or("")).map(|f| (f.text, f.links))
         }
         tools::READ => {
             let set = ask.web.as_ref().ok_or("the web is off")?;

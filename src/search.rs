@@ -1,5 +1,9 @@
-//! Private web search: SearXNG (a metasearch engine) in Docker, on 127.0.0.1 only, started when a chat turns
-//! search on and stopped when no chat needs it. The app itself still talks only to this PC: SearXNG is what
+//! Web search, with one of four engines ([`Engine`]): SearXNG in Docker, a SearXNG the user runs elsewhere, a search
+//! service with the user's key, or the app itself (`web`). When the picked one can't, the built-in one takes over if
+//! the user lets it, but never on the Tor and My VPN routes: it would go around them.
+//!
+//! The most private is SearXNG (a metasearch engine) in Docker, on 127.0.0.1 only, started when a chat turns
+//! search on and stopped when no chat needs it. The app itself then talks only to this PC: SearXNG is what
 //! goes out, and it goes out the route you pick ([`Route`]): directly, through Tor, through your own WireGuard
 //! VPN (gluetun, which blocks everything if the tunnel drops), or through a proxy.
 //!
@@ -7,22 +11,24 @@
 //! cookies, no account and no browser fingerprint. Docker keeps no logs of it (logging is off for these
 //! containers). Only the query text leaves: never the chat.
 //!
-//! The model can also read a page it found ([`read_page`]). `reader.py` fetches it inside the SearXNG container, so
+//! The model can also read a page it found ([`read_page`]). With Docker, `reader.py` fetches it inside the SearXNG container, so
 //! it leaves by the same route, and the page's own markup is taken apart there, not on this PC. The site sees the
-//! route's address, as with a search engine.
+//! route's address, as with a search engine. The other engines read pages with `web`, inside the app.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::secure::{SecureBuf, SecureText};
 use crate::session::Link;
-use crate::settings::{Route, Settings, app_dir};
+use crate::settings::{Engine, Route, Settings, app_dir};
+use crate::web;
 
 pub const PROJECT: &str = "qwenchat-search";
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -33,7 +39,127 @@ pub fn stack_dir() -> PathBuf {
     app_dir().join("search")
 }
 
-// ---- searching ------------------------------------------------------------------------------------------------
+// ---- which engine ---------------------------------------------------------------------------------------------
+
+/// The picked engine couldn't start, so the built-in one does the searches until it's tried again.
+static STAND_IN: AtomicBool = AtomicBool::new(false);
+
+/// Set once a start is over (and still counts).
+pub fn stand_in(on: bool) {
+    STAND_IN.store(on, Ordering::Relaxed);
+}
+
+pub fn standing_in() -> bool {
+    STAND_IN.load(Ordering::Relaxed)
+}
+
+/// The proxy for what the app itself sends ("": straight out). Everything `web` does for a chat passes here, so
+/// nothing goes around Tor or the VPN.
+fn way(s: &Settings) -> Result<&str, String> {
+    match s.route {
+        Route::Direct => Ok(""),
+        Route::Proxy => Ok(s.proxy.trim()),
+        Route::Tor | Route::Vpn => Err(format!("The {} route needs the Docker engine. Pick Direct or Proxy, or search with Docker.", s.route.label())),
+    }
+}
+
+/// May the built-in engine take over from the picked one?
+pub fn falls_back(s: &Settings) -> bool {
+    s.search_fallback && s.engine != Engine::BuiltIn && way(s).is_ok()
+}
+
+fn key_path() -> PathBuf {
+    app_dir().join("search-key")
+}
+
+/// The user's key for a search service, kept encrypted for this Windows account.
+fn key() -> Option<SecureText> {
+    let b = crate::vault::dpapi(&std::fs::read(key_path()).ok()?, false).ok()?;
+    std::str::from_utf8(b.as_bytes()).ok().filter(|k| !k.is_empty()).map(SecureText::from_str)
+}
+
+/// The service the saved key is for.
+pub fn key_service() -> Option<&'static str> {
+    key().map(|k| web::service(k.as_str()))
+}
+
+/// Keep a key ("": forget it).
+pub fn set_key(k: &str) -> Result<(), String> {
+    let k = k.trim();
+    if k.is_empty() {
+        return match std::fs::remove_file(key_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    if k.len() < 8 || k.len() > 300 || !k.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("That doesn't look like a key.".into());
+    }
+    let sealed = crate::vault::dpapi(k.as_bytes(), true)?;
+    std::fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(key_path(), sealed.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Get the picked engine ready. Ok(Some(why)): it can't, and the built-in one stands in.
+pub fn start(s: &Settings, progress: &dyn Fn(&str)) -> Result<Option<String>, String> {
+    check_route(s)?;
+    let r = match s.engine {
+        Engine::Docker => start_docker(s, progress),
+        Engine::Own => web::own_address(&s.searxng).and_then(|u| {
+            progress("Looking for your SearXNG…");
+            web::own_searxng(&u, "healthz", &[], way(s)?, Duration::from_secs(8)).map(|_| ()).map_err(|e| format!("Your SearXNG can't be reached: {e}."))
+        }),
+        Engine::Key => key().map(|_| ()).ok_or_else(|| "No search key is saved. Add one in Settings › Tools › Web search.".into()),
+        Engine::BuiltIn => Ok(()),
+    };
+    match r {
+        Ok(()) => Ok(None),
+        Err(e) if falls_back(s) => Ok(Some(e)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Stop what [`start`] started, if it's something of ours. Doesn't wait.
+pub fn stop_later(engine: Engine) {
+    if engine == Engine::Docker {
+        stop_docker();
+    }
+}
+
+pub fn search(s: &Settings, query: &str) -> Result<Found, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("The search was empty.".into());
+    }
+    let own = |stand_in: bool| web::built_in(query, RESULTS, way(s)?).map(|v| Found { stand_in, ..found(query, &v) });
+    if s.engine == Engine::BuiltIn {
+        return own(false);
+    }
+    if standing_in() && falls_back(s) {
+        return own(true);
+    }
+    let r = match s.engine {
+        Engine::Own => own_searxng(s, query),
+        Engine::Key => key().ok_or_else(|| "No search key is saved.".to_string()).and_then(|k| web::with_key(query, k.as_str(), RESULTS, way(s)?)).map(|v| found(query, &v)),
+        _ => docker_search(s.search_port, query, if falls_back(s) { 3 } else { 5 }),
+    };
+    if falls_back(s) && r.as_ref().map_or(true, |f| f.failed) {
+        return own(true).or(r);
+    }
+    r
+}
+
+fn own_searxng(s: &Settings, query: &str) -> Result<Found, String> {
+    let r = web::own_searxng(&web::own_address(&s.searxng)?, "search", &[("q", query), ("format", "json")], way(s)?, Duration::from_secs(30)).map_err(|e| format!("Your SearXNG can't be reached: {e}."))?;
+    match r.code {
+        200 => Ok(found(query, &r.json().map_err(|_| "Your SearXNG sent something that isn't JSON.".to_string())?)),
+        403 => Err("Your SearXNG doesn't give JSON: add json to search.formats in its settings.yml.".into()),
+        300..400 => Err("Your SearXNG points to another address. Use that one in Settings.".into()),
+        c => Err(format!("Your SearXNG answered HTTP {c}.")),
+    }
+}
+
+// ---- searching with Docker's SearXNG --------------------------------------------------------------------------
 
 /// Percent-encode a query for the URL.
 fn encode(q: &str) -> String {
@@ -85,18 +211,18 @@ pub fn healthy(port: u16) -> bool {
 pub struct Found {
     pub text: SecureText,
     pub links: Vec<Link>,
+    /// the built-in engine found it, because the picked one couldn't
+    pub stand_in: bool,
+    /// nothing came back because the search engines didn't answer
+    failed: bool,
 }
 
-pub fn search(port: u16, query: &str) -> Result<Found, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err("The search was empty.".into());
-    }
+fn docker_search(port: u16, query: &str, tries: u32) -> Result<Found, String> {
     // Right after the stack starts (more so through Tor or a VPN) SearXNG may not answer yet, or every engine
     // fails at once: try again a few times rather than tell the model there's nothing.
     let path = format!("/search?q={}&format=json", encode(query));
     let mut last = Err("The search engine isn't running.".to_string());
-    for attempt in 0..5 {
+    for attempt in 0..tries {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(2500));
         }
@@ -116,8 +242,7 @@ pub fn search(port: u16, query: &str) -> Result<Found, String> {
         }
         let v: Value = serde_json::from_slice(body.as_bytes()).map_err(|_| "The search engine sent something that isn't JSON.".to_string())?;
         let f = found(query, &v);
-        let engines_failed = v["unresponsive_engines"].as_array().is_some_and(|a| !a.is_empty());
-        if !f.links.is_empty() || !engines_failed {
+        if !f.failed {
             return Ok(f);
         }
         last = Ok(f);
@@ -156,7 +281,8 @@ fn found(query: &str, v: &Value) -> Found {
             text.push_str(&format!("No results for \"{query}\": the search engines didn't answer ({}). The search may work again in a moment.", dead.join(", ")));
         }
     }
-    Found { text, links }
+    let failed = links.is_empty() && v["unresponsive_engines"].as_array().is_some_and(|a| !a.is_empty());
+    Found { text, links, stand_in: false, failed }
 }
 
 // ---- reading a page -------------------------------------------------------------------------------------------
@@ -168,21 +294,40 @@ const READER_AT: &str = "/usr/local/qwenchat/reader.py";
 pub fn read_page(s: &Settings, url: &str, part: usize) -> Result<Found, String> {
     let url = url.trim();
     let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
+    let own = |stand_in: bool| web::read(&url, way(s)?).map(|v| Found { stand_in, ..page(&v, part) });
+    if s.engine != Engine::Docker {
+        return own(false);
+    }
+    if standing_in() && falls_back(s) {
+        return own(true);
+    }
+    match docker_read(s, &url)? {
+        Some(v) => match v["error"].as_str() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(page(&v, part)),
+        },
+        None if falls_back(s) => own(true),
+        None => Err("private search isn't running (turn Search off and on again)".into()),
+    }
+}
+
+/// What `reader.py` says about a page (None: its container doesn't run).
+fn docker_read(s: &Settings, url: &str) -> Result<Option<Value>, String> {
     let proxy = match s.route {
         Route::Tor => "socks5h://tor:9050",
         Route::Proxy => s.proxy.trim(),
         _ => "",
     };
     // the link goes in through stdin: a command line can be read by other programs
-    let mut run = Command::new("docker")
+    let run = Command::new("docker")
         .args(["exec", "-i", "--user", "65534", &format!("{PROJECT}-searxng-1"), "sh", "-c"])
         .arg(format!("p=/usr/local/searxng/.venv/bin/python3; [ -x $p ] || p=python3; exec $p -I {READER_AT}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(NO_WINDOW)
-        .spawn()
-        .map_err(|_| "Docker isn't installed (or isn't on PATH).".to_string())?;
+        .spawn();
+    let Ok(mut run) = run else { return Ok(None) };
     if let Some(mut i) = run.stdin.take() {
         let _ = i.write_all(json!({"url": url, "proxy": proxy}).to_string().as_bytes());
     }
@@ -202,11 +347,7 @@ pub fn read_page(s: &Settings, url: &str, part: usize) -> Result<Found, String> 
         }
     }
     let _ = run.wait();
-    let v: Value = serde_json::from_slice(buf.as_bytes()).map_err(|_| "private search isn't running (turn Search off and on again)".to_string())?;
-    if let Some(e) = v["error"].as_str() {
-        return Err(e.to_string());
-    }
-    Ok(page(&v, part))
+    Ok(serde_json::from_slice(buf.as_bytes()).ok())
 }
 
 fn page(v: &Value, part: usize) -> Found {
@@ -225,7 +366,7 @@ fn page(v: &Value, part: usize) -> Found {
     if k == 1 && !links.is_empty() {
         text.push_str(&format!("\n\nLinks on the page:\n{}", links.join("\n")));
     }
-    Found { text, links: vec![Link { title, url }] }
+    Found { text, links: vec![Link { title, url }], stand_in: false, failed: false }
 }
 
 // ---- the Docker stack -----------------------------------------------------------------------------------------
@@ -268,6 +409,9 @@ fn secret() -> String {
 
 /// Check a route's own setting before anything starts.
 pub fn check_route(s: &Settings) -> Result<(), String> {
+    if s.engine != Engine::Docker {
+        way(s)?;
+    }
     match s.route {
         Route::Proxy => {
             let p = s.proxy.trim();
@@ -383,8 +527,7 @@ fn write_stack(s: &Settings) -> Result<(), String> {
 
 /// Write the stack for the route and start it; then wait for SearXNG to answer (the first start downloads
 /// the images, a few hundred MB).
-pub fn start(s: &Settings, progress: &dyn Fn(&str)) -> Result<(), String> {
-    check_route(s)?;
+fn start_docker(s: &Settings, progress: &dyn Fn(&str)) -> Result<(), String> {
     docker_running()?;
     write_stack(s)?;
     progress("Starting private search…");
@@ -417,7 +560,7 @@ pub fn start(s: &Settings, progress: &dyn Fn(&str)) -> Result<(), String> {
 }
 
 /// Stop the stack (its containers stay, so the next start is quick). Doesn't wait.
-pub fn stop_later() {
+fn stop_docker() {
     let _ = Command::new("docker")
         .args(["compose", "-p", PROJECT, "stop", "-t", "3"])
         .current_dir(stack_dir())
@@ -497,6 +640,32 @@ mod tests {
         assert_eq!(searxng_settings(&s, "k")["outgoing"]["proxies"]["all://"][0], "socks5h://host.docker.internal:1080");
     }
 
+    #[test]
+    fn the_built_in_engine_never_goes_around_the_route() {
+        let mut s = Settings::default();
+        assert!(falls_back(&s) && way(&s) == Ok(""));
+        s.route = Route::Proxy;
+        s.proxy = " socks5h://127.0.0.1:1080 ".into();
+        assert!(falls_back(&s) && way(&s) == Ok("socks5h://127.0.0.1:1080"));
+        for route in [Route::Tor, Route::Vpn] {
+            s.route = route;
+            s.engine = Engine::Docker;
+            assert!(!falls_back(&s) && way(&s).is_err());
+            for engine in [Engine::Own, Engine::Key, Engine::BuiltIn] {
+                s.engine = engine;
+                assert!(!falls_back(&s) && check_route(&s).is_err());
+                assert!(search(&s, "x").is_err() && read_page(&s, "https://example.com", 1).is_err());
+            }
+        }
+        s.route = Route::Direct;
+        assert!(!falls_back(&s) && check_route(&s).is_ok());
+        s.engine = Engine::Key;
+        s.search_fallback = false;
+        assert!(!falls_back(&s));
+        let v = json!({"results": [], "unresponsive_engines": [["bing", "timeout"]]});
+        assert!(found("q", &v).failed && !found("q", &json!({"results": []})).failed);
+    }
+
     /// Needs Docker (and the internet): `QWKCHAT_DATA=<scratch> cargo test live_page -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -504,7 +673,7 @@ mod tests {
         // (QWKCHAT_ROUTE=tor: through Tor)
         let route = Route::from_key(&std::env::var("QWKCHAT_ROUTE").unwrap_or_default());
         let s = Settings { route, ..Settings::default() };
-        start(&s, &|m| println!("{m}")).unwrap();
+        assert_eq!(start(&s, &|m| println!("{m}")), Ok(None));
         for url in ["https://example.com", "https://doc.rust-lang.org/std/io/trait.BufRead.html", "en.wikipedia.org/wiki/Lighthouse"] {
             let f = read_page(&s, url, 1).unwrap();
             println!("{url}: {} characters, {} links", f.text.as_str().len(), f.links.len());
@@ -515,7 +684,24 @@ mod tests {
             let e = read_page(&s, url, 1).err().unwrap_or_else(|| panic!("{url} was read"));
             println!("{url}: {e}");
         }
-        assert!(!search(s.search_port, "lighthouse history").unwrap().links.is_empty());
-        stop_later();
+        assert!(!search(&s, "lighthouse history").unwrap().links.is_empty());
+        stop_later(s.engine);
+    }
+
+    /// Needs the internet, and Docker not running: `QWKCHAT_DATA=<scratch> cargo test live_stand_in -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_stand_in() {
+        let s = Settings::default();
+        println!("{}", start(&s, &|_| {}).unwrap().expect("Docker runs"));
+        stand_in(true);
+        let f = search(&s, "lighthouse history").unwrap();
+        println!("{}", f.text.as_str());
+        assert!(f.stand_in && f.links.len() == RESULTS);
+        let p = read_page(&s, &f.links[0].url, 1).unwrap();
+        assert!(p.stand_in && p.text.as_str().len() > 1000);
+        stand_in(false);
+        // the container goes away in the middle of a chat
+        assert!(search(&s, "lighthouse history").unwrap().stand_in && read_page(&s, "https://example.com", 1).unwrap().stand_in);
     }
 }

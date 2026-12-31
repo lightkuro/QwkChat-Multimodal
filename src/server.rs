@@ -475,7 +475,9 @@ fn models_from(v: &Value) -> Vec<ModelInfo> {
 /// What the gateway knows of a model without loading it (`GET /x/info`; trays without it answer 404 → None).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelDetails {
+    /// how much context it's given, and the most it was made for
     pub ctx: Option<u64>,
+    pub max_ctx: Option<u64>,
     pub vision: Option<bool>,
     /// it listens to sound (None: an older tray, or its file couldn't be read)
     pub audio: Option<bool>,
@@ -521,7 +523,7 @@ fn details_from(v: &Value) -> ModelDetails {
         })
         .collect();
     let sampling = v["sampling"].as_object().map(|o| o.iter().filter_map(|(k, x)| Some((k.clone(), x.as_f64()?))).collect()).unwrap_or_default();
-    ModelDetails { ctx: v["ctx"].as_u64(), vision: v["vision"].as_bool(), audio: v["audio"].as_bool(), flags, sampling }
+    ModelDetails { ctx: v["ctx"].as_u64(), max_ctx: v["max_ctx"].as_u64(), vision: v["vision"].as_bool(), audio: v["audio"].as_bool(), flags, sampling }
 }
 
 /// The voice model QwkTray uses when a request names none.
@@ -574,18 +576,6 @@ pub fn audio_server() -> Option<std::path::PathBuf> {
 }
 
 /// POST a body to a server on this PC, as [`gateway_post`] says.
-/// GET from an app the tray opens a door to (it may have to start first).
-#[cfg(feature = "image-apps")]
-pub fn get(port: u16, path: &str, timeout: Duration, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<crate::secure::SecureBuf, String> {
-    ask(port, &format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{APP_HEADER}\r\n\r\n"), b"", timeout, cancel)
-}
-
-/// A quick look at one of the gateway's addresses (None: it hasn't got that one).
-#[cfg(feature = "image-apps")]
-pub fn fetch(port: u16, path: &str, timeout: Duration) -> Option<Value> {
-    request(port, "GET", path, None, timeout).filter(|r| r.0 == 200).map(|r| r.1)
-}
-
 pub fn post(port: u16, path: &str, ctype: &str, body: &[u8], timeout: Duration, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<crate::secure::SecureBuf, String> {
     let head = format!("POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{APP_HEADER}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n", body.len());
     ask(port, &head, body, timeout, cancel)

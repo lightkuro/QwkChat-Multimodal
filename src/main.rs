@@ -8,16 +8,17 @@
 //!
 //! `--picture` and `--speech` open with the message box making pictures or speech instead of chatting.
 //!
-//! Both can attach pictures, search the web privately (SearXNG in Docker, off by default per chat), compact a
+//! Both can attach pictures, search the web privately (SearXNG in Docker or without it, off by default per chat), compact a
 //! long chat into a summary, and be reached from your own devices over Tailscale (`remote`, off by default).
 //!
 //! Modules: `api` (chat backends), `server` (port, health, unload), `session` (one chat), `store`/`vault` (where
 //! chats are kept), `attach` (pictures), `extensions` (making pictures and speech, plugins), `tools` (their commands
 //! and the model's tool calls), `swap` (sharing the GPU), `clip`/`sound` (sound, the speakers and microphone),
 //! `voices` (the voice library), `talk` (conversation), `hearing` (speech recognition), `theater` (two agents play a
-//! scene; optional), `look` (size and colour), `search` (SearXNG), `remote` (tailnet page), `settings`, `secure`
+//! scene; optional), `look` (size and colour), `search` and `web` (searches and pages), `remote` (tailnet page), `settings`, `secure`
 //! (wiping allocator, locked buffers, private clipboard), `ui` (rows for the window).
 
+mod addons;
 mod agents;
 mod api;
 mod attach;
@@ -31,12 +32,15 @@ mod crop;
 #[cfg(feature = "trace")]
 mod drive;
 mod extensions;
+mod find;
 mod folders;
+mod friends;
 mod guests;
 mod hearing;
 mod look;
 mod markdown;
 mod math;
+mod mcp;
 mod media;
 mod pages;
 mod preload;
@@ -46,7 +50,9 @@ mod profiles;
 mod remote;
 mod runner;
 mod search;
+mod web;
 mod secure;
+mod seats;
 mod select;
 mod server;
 mod session;
@@ -56,23 +62,6 @@ mod store;
 mod subagents;
 mod swap;
 mod talk;
-#[cfg(feature = "image-apps")]
-#[path = "../private/image_apps.rs"]
-mod image_apps;
-#[cfg(not(feature = "image-apps"))]
-#[path = "no_image_apps.rs"]
-mod image_apps;
-#[cfg(feature = "link-clips")]
-#[path = "../private/clips.rs"]
-mod clips;
-#[cfg(not(feature = "link-clips"))]
-#[path = "no_clips.rs"]
-mod clips;
-#[cfg(feature = "theater")]
-#[path = "../private/theater.rs"]
-mod theater;
-#[cfg(not(feature = "theater"))]
-#[path = "no_theater.rs"]
 mod theater;
 mod tools;
 mod ui;
@@ -88,7 +77,6 @@ mod phone;
 mod shapes;
 mod workflows;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -105,7 +93,7 @@ use attach::Picture;
 use secure::{SecureBuf, SecureText};
 use server::{Current, Endpoint, Health, Kind, Server};
 use session::{ChatId, Compose, Mode, Session};
-use settings::{Route, Settings};
+use settings::{Engine, Route, Settings};
 use store::{ChatStore, MemoryStore};
 use vault::{Protection, Vault};
 
@@ -203,7 +191,20 @@ enum SearchState {
     On,
 }
 
+/// A message in line.
+struct Queued {
+    id: u64,
+    text: SecureText,
+    images: Vec<Picture>,
+    media: Vec<media::Media>,
+}
+
 struct App {
+    /// which seat this is (0: the window on this PC), and the device it's for
+    seat: u32,
+    device: Option<Arc<seats::Device>>,
+    /// replies are read aloud on that device
+    aloud: bool,
     ui: ChatWindow,
     mode: Mode,
     session: Session,
@@ -222,8 +223,6 @@ struct App {
     /// rounds of tool calls in the current reply, and the pictures and clips it made
     rounds: u32,
     made: u32,
-    /// the current turn was asked for from a phone (its sound plays there, not on this PC)
-    from_phone: bool,
     compact_text: SecureText,
     /// what the user asked /compact to keep
     compact_focus: String,
@@ -249,6 +248,8 @@ struct App {
     models: Vec<server::ModelInfo>,
     /// what the gateway says of a model (None: asked, no answer), per id
     details: std::collections::HashMap<String, Option<server::ModelDetails>>,
+    /// each model's context: what it's given, and the most it was made for
+    sizes: std::collections::HashMap<String, (u64, Option<u64>)>,
     /// shared with the server watcher
     watch: Arc<Watch>,
     agents: agents::Agents,
@@ -276,15 +277,13 @@ struct App {
     search: SearchState,
     /// this window started (or used) the search containers, so it stops them
     search_used: bool,
+    /// counts the starts, so one that was overtaken by a change in Settings says nothing
+    search_turn: u32,
     search_idle: slint::Timer,
     remote: Option<remote::Remote>,
     hub: Arc<remote::Hub>,
     remote_dirty: bool,
     remote_pics_dirty: bool,
-    /// the reply whose sound the remote page asked for, why it couldn't be made, and the one being made
-    listen: Option<usize>,
-    listen_failed: String,
-    listen_job: Option<Arc<AtomicBool>>,
     /// counts the looks at the picture being drawn
     preview_no: u64,
     remote_timer: slint::Timer,
@@ -339,8 +338,13 @@ struct App {
     said_at: Option<Instant>,
     /// two agents playing a scene
     stage: theater::Stage,
-    #[cfg_attr(not(feature = "image-apps"), allow(dead_code))]
-    image_apps: image_apps::State,
+    addons: addons::State,
+    /// messages written while a reply was still coming, sent one after another (`queue_waits`: not by themselves,
+    /// because the reply was stopped or failed)
+    queue: Vec<Queued>,
+    queue_waits: bool,
+    /// a reply is being stopped to send the first one
+    send_now: bool,
     /// a message being edited: what's sent next takes its place
     editing: Option<usize>,
     /// subagents working in the background, and how often their answers made the model go on by itself
@@ -358,25 +362,23 @@ struct App {
     guests: Arc<guests::Guests>,
     /// remote access on the home network, besides `remote`'s Tailscale
     lan: Option<remote::Remote>,
+    /// guests over the internet (see `friends.rs`)
+    friends: friends::State,
     #[cfg(feature = "trace")]
     drive_timer: slint::Timer,
 }
 
-thread_local! {
-    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-}
-
-/// Run `f` on the app state. Every entry point is queued on the event loop, so this never nests.
+/// Run `f` on the app state of the seat whose turn it is (see `seats.rs`). Every entry point is queued on the event
+/// loop, so this never nests.
 fn app(f: impl FnOnce(&mut App)) {
-    APP.with(|a| {
-        if let Ok(mut a) = a.try_borrow_mut() {
-            if let Some(a) = a.as_mut() {
-                f(a);
-            }
-        } else {
-            trace!("app() skipped: App already borrowed");
-        }
-    });
+    let Some(slot) = seats::slot(seats::here()) else { return };
+    let Ok(mut a) = slot.try_borrow_mut() else {
+        trace!("app() skipped: App already borrowed");
+        return;
+    };
+    if let Some(a) = a.as_mut() {
+        f(a);
+    }
 }
 
 /// Run someone else's code on text we don't control: None if it panicked. (Any other panic ends the app: see `main`.)
@@ -405,46 +407,114 @@ fn quit() {
 
 /// Wipe everything we hold before the process goes (saved chats are saved first).
 fn shutdown() {
-    APP.with(|cell| {
-        let taken = match cell.try_borrow_mut() {
-            Ok(mut a) => a.take(),
-            Err(_) => None,
-        };
-        if let Some(mut a) = taken {
-            a.watchdog.stop();
-            if let Some(live) = a.stream.take() {
-                live.cancel.cancel();
-            }
-            if a.mode == Mode::Saved {
-                save_current(&mut a);
-            }
-            for r in a.remote.take().into_iter().chain(a.lan.take()) {
-                r.stop();
-            }
-            a.hub.wipe();
-            a.guests.close();
-            talk::mic_off(&mut a);
-            hearing::close(&a.hearing);
-            voices::stop(&mut a);
-            if a.search_used {
-                search::stop_later();
-            }
-            a.session.wipe();
-            pages::wipe_others(&mut a);
-            a.agents.wipe();
-            a.memory.wipe();
-            a.attachments.clear();
-            media::clear(&mut a);
-            a.vault = None;
-            a.rows.set_vec(Vec::new());
-            trace!("wiped");
-        }
-    });
+    seats::close_all();
+    if let Some(a) = seats::take(seats::WINDOW) {
+        put_away(a);
+        trace!("wiped");
+    }
     secure::forget_clipboard();
 }
 
+/// A seat ends: its chat is saved, or wiped.
+fn put_away(mut a: App) {
+    a.watchdog.stop();
+    a.watch.gone.store(true, Ordering::Relaxed);
+    if let Some(live) = a.stream.take() {
+        live.cancel.cancel();
+    }
+    if a.mode == Mode::Saved {
+        save_current(&mut a);
+    }
+    for r in a.remote.take().into_iter().chain(a.lan.take()) {
+        r.stop();
+    }
+    if a.seat == seats::WINDOW {
+        friends::shut(&mut a);
+        addons::shut();
+    }
+    a.hub.wipe();
+    a.guests.close();
+    talk::mic_off(&mut a);
+    hearing::close(&a.hearing);
+    voices::stop(&mut a);
+    if a.search_used {
+        search::stop_later(a.settings.engine);
+    }
+    a.session.wipe();
+    pages::wipe_others(&mut a);
+    a.agents.wipe();
+    a.memory.wipe();
+    a.attachments.clear();
+    media::clear(&mut a);
+    a.vault = None;
+    a.rows.set_vec(Vec::new());
+}
+
 fn later(f: impl FnOnce(&mut App) + Send + 'static) {
-    let _ = slint::invoke_from_event_loop(move || app(f));
+    let seat = seats::here();
+    let _ = slint::invoke_from_event_loop(move || seats::within(seat, || app(f)));
+}
+
+/// Another seat saved the settings.
+fn settings_changed(a: &mut App, s: &Settings) {
+    if a.settings == *s {
+        return;
+    }
+    let engine = a.settings.engine != s.engine;
+    a.settings = s.clone();
+    a.watch.use_gateway.store(s.use_gateway, Ordering::Relaxed);
+    choices::sync_models(a);
+    choices::sync_options(a);
+    extensions::sync(a);
+    talk::sync_voice(a);
+    sync_thinking(a);
+    sync_composer(a);
+    sync_settings(a);
+    if a.seat == seats::WINDOW {
+        look::apply(a);
+        look::apply_icon(a);
+        look::sync_fonts(a);
+        look::sync_dark(a);
+        look::paint(&a.ui, &a.settings.color, a.dark);
+    }
+    if engine && a.session.search {
+        restart_search_if_on(a);
+    }
+    refresh_status(a);
+}
+
+/// Another seat saved agents or voices.
+fn shared_changed(a: &mut App) {
+    a.agents = agents::Agents::load_plain();
+    voices::read_again(a);
+    if a.device.as_ref().is_none_or(|d| d.own) {
+        choices::load_vault_agents(a);
+    }
+    choices::sync_agents(a);
+    choices::sync_models(a);
+}
+
+/// Another seat saved, moved or deleted a chat, or changed the folders.
+fn chats_changed(a: &mut App, chat: Option<ChatId>, gone: bool) {
+    let Some(v) = a.vault.as_mut() else { return };
+    v.folders_changed();
+    if chat == Some(a.session.id) && !busy(a) {
+        // (the same chat is open here: what was said in it elsewhere belongs to it)
+        match a.vault.as_ref().map(|v| v.load(a.session.id)) {
+            Some(Ok(mut s)) if !gone => {
+                if let Some(v) = &a.vault {
+                    v.load_sounds(&mut s);
+                }
+                a.session.wipe();
+                a.session = s;
+                a.html_cache.clear();
+                show_session(a);
+            }
+            _ => reset_chat(a),
+        }
+    }
+    refresh_chats(a);
+    refresh_status(a);
 }
 
 /// Files dropped on the window become attachments.
@@ -526,20 +596,65 @@ fn main() {
     look::paint(&ui, &settings.color, dark);
     // (the chat page's scenes start anywhere)
     ui.global::<Bridge>().set_scene_n(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_millis() as i32 % 5));
+    seats::put(seats::WINDOW, build(seats::WINDOW, ui, mode, settings));
+    for (flag, c) in [("--picture", Compose::Picture), ("--speech", Compose::Speech)] {
+        if args.iter().any(|a| a == flag) {
+            app(|a| a.session.compose = c);
+        }
+    }
+    // (trace builds can skip the guard, to test the direct-exit fallback)
+    #[cfg(feature = "trace")]
+    let _guarded = std::env::var_os("QWKCHAT_NOGUARD").is_none() && platform::guard_event_target();
+    #[cfg(not(feature = "trace"))]
+    let _guarded = platform::guard_event_target();
+    trace!("event target guarded: {_guarded}");
+    app(|a| {
+        begin(a);
+        if a.mode == Mode::Saved {
+            open_vault(a);
+        }
+        let _ = a.ui.show();
+    });
+    // remote access left on last time: start it once the window is up
+    later(|a| {
+        look::apply(a);
+        look::apply_icon(a);
+        look::sync_fonts(a);
+        a.ui.global::<Bridge>().set_side_open(a.settings.side);
+        look::sync_dark(a);
+        #[cfg(feature = "trace")]
+        drive::start(a);
+        friends::clean_up(a);
+        a.remote_timer.start(slint::TimerMode::Repeated, Duration::from_secs(4), || {
+            seats::tidy();
+            app(count_guests);
+        });
+        if a.settings.remote {
+            set_remote(a, true);
+        }
+        if a.settings.lan {
+            set_lan(a, true);
+        }
+    });
+
+    let _ = slint::run_event_loop_until_quit();
+    trace!("event loop ended");
+    shutdown();
+    trace!("main returns");
+}
+
+/// A seat's state, around its window.
+fn build(seat: u32, ui: ChatWindow, mode: Mode, settings: Settings) -> App {
     let rows = Rc::new(VecModel::<MessageView>::default());
     ui.global::<Bridge>().set_messages(ModelRc::from(rows.clone()));
     ui.global::<Bridge>().set_saved_mode(mode == Mode::Saved);
     ui.global::<Theme>().set_temporary(mode != Mode::Saved);
     wire(&ui);
+    shapes::install(&ui);
 
     let mut session = Session::new(mode);
     session.model = settings.default_model.clone();
     session.create = settings.ext.model_tools;
-    for (flag, c) in [("--picture", Compose::Picture), ("--speech", Compose::Speech)] {
-        if args.iter().any(|a| a == flag) {
-            session.compose = c;
-        }
-    }
     let watch = Watch::new(settings.use_gateway, &session.model);
     // the first answer from the watcher says whether the gateway runs; until then, the tray's current model
     let endpoint = server::discover();
@@ -551,7 +666,13 @@ fn main() {
     // probe page locking once so the badge can say how private memory is
     drop(secure::SecureBuf::with_capacity(1));
 
-    let a = App {
+    App {
+        seat,
+        device: None,
+        aloud: false,
+        queue: Vec::new(),
+        queue_waits: false,
+        send_now: false,
         ui,
         mode,
         session,
@@ -566,7 +687,6 @@ fn main() {
         stream: None,
         rounds: 0,
         made: 0,
-        from_phone: false,
         compact_text: SecureText::new(),
         compact_focus: String::new(),
         ctx_exact: None,
@@ -582,6 +702,7 @@ fn main() {
         gateway: None,
         models: Vec::new(),
         details: std::collections::HashMap::new(),
+        sizes: std::collections::HashMap::new(),
         watch,
         agents: agents::Agents::load_plain(),
         profiles: profiles::load(),
@@ -593,7 +714,7 @@ fn main() {
         closing: false,
         pump: slint::Timer::default(),
         flash: slint::Timer::default(),
-        dark,
+        dark: look::dark(&settings),
         last_speed: String::new(),
         pending_link: None,
         pending_delete: None,
@@ -601,14 +722,12 @@ fn main() {
         settings,
         search: SearchState::Off,
         search_used: false,
+        search_turn: 0,
         search_idle: slint::Timer::default(),
         remote: None,
         hub: remote::Hub::new(),
         remote_dirty: false,
         remote_pics_dirty: true,
-        listen: None,
-        listen_failed: String::new(),
-        listen_job: None,
         preview_no: 0,
         remote_timer: slint::Timer::default(),
         html_cache: Vec::new(),
@@ -645,61 +764,32 @@ fn main() {
         onward: 0,
         run_wait: None,
         run_denied: false,
-        image_apps: Default::default(),
+        addons: Default::default(),
         preload: None,
         preload_timer: slint::Timer::default(),
         guests: guests::Guests::new(),
         lan: None,
+        friends: Default::default(),
         #[cfg(feature = "trace")]
         drive_timer: slint::Timer::default(),
-    };
-    APP.with(|cell| *cell.borrow_mut() = Some(a));
-    // (trace builds can skip the guard, to test the direct-exit fallback)
-    #[cfg(feature = "trace")]
-    let _guarded = std::env::var_os("QWKCHAT_NOGUARD").is_none() && platform::guard_event_target();
-    #[cfg(not(feature = "trace"))]
-    let _guarded = platform::guard_event_target();
-    trace!("event target guarded: {_guarded}");
-    app(|a| {
-        set_private_tip(a);
-        if a.mode == Mode::Temporary {
-            // agents kept in the vault, when it opens with the Windows login alone (just to read them)
-            choices::load_vault_agents(a);
-        }
-        choices::sync_agents(a);
-        choices::sync_models(a);
-        choices::sync_options(a);
-        extensions::sync(a);
-        sync_thinking(a);
-        sync_composer(a);
-        sync_settings(a);
-        refresh_status(a);
-        if a.mode == Mode::Saved {
-            open_vault(a);
-        }
-        let _ = a.ui.show();
-    });
-    // remote access left on last time: start it once the window is up
-    later(|a| {
-        look::apply(a);
-        look::apply_icon(a);
-        look::sync_fonts(a);
-        a.ui.global::<Bridge>().set_side_open(a.settings.side);
-        look::sync_dark(a);
-        #[cfg(feature = "trace")]
-        drive::start(a);
-        if a.settings.remote {
-            set_remote(a, true);
-        }
-        if a.settings.lan {
-            set_lan(a, true);
-        }
-    });
+    }
+}
 
-    let _ = slint::run_event_loop_until_quit();
-    trace!("event loop ended");
-    shutdown();
-    trace!("main returns");
+/// What a new seat shows before anything is known.
+fn begin(a: &mut App) {
+    set_private_tip(a);
+    if a.mode == Mode::Temporary && a.device.as_ref().is_none_or(|d| d.own) {
+        // agents kept in the vault, when it opens with the Windows login alone (just to read them)
+        choices::load_vault_agents(a);
+    }
+    choices::sync_agents(a);
+    choices::sync_models(a);
+    choices::sync_options(a);
+    extensions::sync(a);
+    sync_thinking(a);
+    sync_composer(a);
+    sync_settings(a);
+    refresh_status(a);
 }
 
 fn wire(ui: &ChatWindow) {
@@ -707,12 +797,14 @@ fn wire(ui: &ChatWindow) {
     b.on_send(|text| {
         let mut ok = false;
         app(|a| {
-            a.from_phone = false;
             ok = send(a, text.as_str());
         });
         ok
     });
     b.on_stop(|| app(stop));
+    b.on_queue_now(|id| app(|a| queue_now(a, id.parse().unwrap_or(0))));
+    b.on_queue_edit(|id| app(|a| queue_drop(a, id.parse().unwrap_or(0), true)));
+    b.on_queue_drop(|id| app(|a| queue_drop(a, id.parse().unwrap_or(0), false)));
     b.on_set_thinking(|label| app(|a| set_thinking(a, label.as_str())));
     b.on_set_thinking_cap(|text| {
         app(|a| {
@@ -843,6 +935,35 @@ fn wire(ui: &ChatWindow) {
             let _ = a.settings.save();
         })
     });
+    b.on_set_engine(|e| app(|a| set_engine(a, Engine::from_key(e.as_str()))));
+    b.on_set_search_fallback(|on| {
+        app(|a| {
+            a.settings.search_fallback = on;
+            let _ = a.settings.save();
+            sync_settings(a);
+            // (it was in use: back to the picked engine)
+            if !on && search::standing_in() {
+                restart_search_if_on(a);
+            }
+        })
+    });
+    b.on_set_searxng(|t| {
+        app(|a| {
+            a.settings.searxng = t.trim().to_string();
+            let _ = a.settings.save();
+        })
+    });
+    b.on_use_searxng(|| app(restart_search_if_on));
+    b.on_save_search_key(|k| {
+        app(|a| {
+            let r = search::set_key(k.as_str());
+            sync_settings(a);
+            match r {
+                Ok(()) => restart_search_if_on(a),
+                Err(e) => a.ui.global::<Bridge>().set_search_status(e.into()),
+            }
+        })
+    });
     b.on_pick_wireguard(|| {
         app(|a| {
             let owner = window_handle(a);
@@ -855,6 +976,11 @@ fn wire(ui: &ChatWindow) {
         })
     });
     b.on_set_remote(|on| app(|a| set_remote(a, on)));
+    b.on_set_friends(|on| app(|a| friends::set_on(a, on)));
+    b.on_set_friends_hours(|h| app(|a| friends::set_hours(a, &h)));
+    b.on_new_friends_link(|| app(friends::new_link));
+    b.on_copy_friends_link(|| app(friends::copy_link));
+    b.on_allow_friends(|| app(|a| ui::open_url(a.ui.global::<Bridge>().get_friends_allow().as_str())));
     b.on_open_saved(open_saved);
     b.on_set_remote_https(|on| {
         app(|a| {
@@ -911,11 +1037,15 @@ fn wire(ui: &ChatWindow) {
     b.on_show_page(|html| app(|a| extensions::show_page(a, &html)));
     b.on_allow_run(|yes| app(|a| extensions::allow_run(a, yes)));
     b.on_use_output(|i| app(|a| extensions::use_output(a, i.max(0) as usize)));
-    b.on_set_image_apps_for(|id| app(|a| image_apps::set_for(a, &id)));
-    b.on_open_image_app(|id| app(|a| image_apps::open(a, &id)));
-    b.on_make_image_helper(|| app(image_apps::make_helper));
+    b.on_set_addon_who(|id, who| app(|a| addons::set_who(a, &id, &who)));
+    b.on_open_addon_link(|url| app(|a| addons::open(a, &url)));
+    b.on_make_addon_agent(|id| {
+        app(|a| {
+            addons::make_agent(a, &id);
+        })
+    });
     b.on_workflow_from_file(|| app(workflows::from_file));
-    b.on_workflow_with_model(|| later(workflows::with_model));
+    b.on_start_addon(|id, n| later(move |a| addons::start_chat(a, &id, n.max(0) as usize)));
     b.on_set_run(|k, v| app(|a| extensions::set_run(a, &k, &v)));
     b.on_check_runner(|| app(extensions::check_runner));
     b.on_get_run_image(|| app(extensions::get_run_image));
@@ -963,6 +1093,21 @@ fn wire(ui: &ChatWindow) {
     b.on_set_ext_images(|on| app(|a| extensions::set_images(a, on)));
     b.on_set_image_size(|v| app(|a| extensions::set_image_size(a, &v)));
     b.on_set_image_workflow(|v| app(|a| extensions::set_image_workflow(a, &v)));
+    b.on_set_edit_workflow(|v| app(|a| extensions::set_edit_workflow(a, &v)));
+    b.on_set_advanced(|on| {
+        app(|a| {
+            a.settings.advanced = on;
+            let _ = a.settings.save();
+            sync_settings(a);
+        })
+    });
+    b.on_set_before(|on, t| {
+        app(|a| {
+            (a.settings.before_on, a.settings.before) = (on, t.chars().take(8000).collect());
+            let _ = a.settings.save();
+            a.ui.global::<Bridge>().set_before_on(on);
+        })
+    });
     b.on_set_ext_voice(|on| app(|a| extensions::set_voice(a, on)));
     b.on_set_voice_model(|v| app(|a| extensions::set_voice_model(a, &v)));
     b.on_set_auto_read(|on| app(|a| extensions::set_auto_read(a, on)));
@@ -1005,6 +1150,7 @@ fn wire(ui: &ChatWindow) {
     b.on_rename_chat(|n| app(|a| folders::rename(a, &n)));
     b.on_ask_delete_this_folder(|id| app(|a| folders::ask_delete_this(a, &id)));
     b.on_set_create(|on| app(|a| extensions::set_create(a, on)));
+    b.on_set_knows_voice(|on| app(|a| extensions::set_knows_voice(a, on)));
     b.on_set_image_count(|n| app(|a| extensions::set_image_count(a, &n)));
     b.on_set_model_tools(|on| app(|a| extensions::set_model_tools(a, on)));
     b.on_set_info_tool(|on| app(|a| extensions::set_info_tool(a, on)));
@@ -1022,7 +1168,7 @@ fn wire(ui: &ChatWindow) {
     b.on_crop_typed(|f, t| app(|a| voices::crop_typed(a, &f, &t)));
     b.on_crop_show(|m, l| app(|a| voices::crop_view(a, m as f64, l as f64)));
     b.on_crop_voice(|id| app(|a| voices::crop_voice(a, &id)));
-    b.on_fetch_link(|l| app(|a| clips::fetch(a, &l)));
+    b.on_fetch_link(|l| app(|a| voices::fetch_link(a, &l)));
     b.on_hear_words(|| app(voices::hear_words));
     b.on_keep_import(|n, w| app(|a| voices::keep_import(a, &n, &w)));
     b.on_drop_import(|| {
@@ -1082,7 +1228,7 @@ fn wire(ui: &ChatWindow) {
             });
         })
     });
-    b.on_answer_again(|i| app(|a| answer_again(a, i.max(0) as usize, false)));
+    b.on_answer_again(|i| app(|a| answer_again(a, i.max(0) as usize)));
     b.on_edit_message(|i| app(|a| edit_message(a, i.max(0) as usize)));
     // the home network
     b.on_set_lan(|on| app(|a| set_lan(a, on)));
@@ -1114,7 +1260,6 @@ fn wire(ui: &ChatWindow) {
     b.on_set_voice_style(|v| app(|a| extensions::set_voice_style(a, &v)));
     b.on_again(|i| {
         app(|a| {
-            a.from_phone = false;
             extensions::again(a, i.max(0) as usize)
         })
     });
@@ -1122,7 +1267,10 @@ fn wire(ui: &ChatWindow) {
     b.on_edit_made(|i| app(|a| extensions::edit_made(a, i.max(0) as usize)));
     b.on_save_clip(|i| app(|a| extensions::save_clip(a, i.max(0) as usize)));
     b.on_save_picture(|i, k| app(|a| extensions::save_picture(a, i.max(0) as usize, k.max(0) as usize)));
+    b.on_find_setting(|t| app(|a| find::show(a, t.as_str())));
+    b.on_go_found(|i| app(|a| find::go(a, i.max(0) as usize)));
     b.on_edit_agent(|id| app(|a| choices::edit_agent(a, id.as_str())));
+    b.on_agent_page(|id| app(|a| choices::agent_page(a, id.as_str())));
     b.on_set_ed_model(|id| app(|a| choices::set_ed_model(a, id.as_str())));
     b.on_set_ed_switch(|k, v| app(|a| choices::set_ed_switch(a, k.as_str(), v.as_str())));
     b.on_ed_media_picked(|| app(choices::sync_editor));
@@ -1159,11 +1307,13 @@ struct Watch {
     send_port: Arc<AtomicU16>,
     /// look again now (a model was picked)
     poked: AtomicBool,
+    /// its seat has ended
+    gone: AtomicBool,
 }
 
 impl Watch {
     fn new(use_gateway: bool, want: &str) -> Arc<Watch> {
-        Arc::new(Watch { want: Mutex::new(want.to_string()), use_gateway: AtomicBool::new(use_gateway), send_port: Arc::new(AtomicU16::new(server::DEFAULT_PORT)), poked: AtomicBool::new(false) })
+        Arc::new(Watch { want: Mutex::new(want.to_string()), use_gateway: AtomicBool::new(use_gateway), send_port: Arc::new(AtomicU16::new(server::DEFAULT_PORT)), poked: AtomicBool::new(false), gone: AtomicBool::new(false) })
     }
 
     fn poke(&self) {
@@ -1173,8 +1323,8 @@ impl Watch {
 
 /// On a thread of its own: find the gateway, the chat's model and its server, and poll that server's `/health`.
 fn watch_server(current: Arc<Current>, fast: Arc<AtomicBool>, watch: Arc<Watch>) {
-    std::thread::spawn(move || {
-        loop {
+    crate::seats::spawn(move || {
+        while !watch.gone.load(Ordering::Relaxed) {
             watch.poked.store(false, Ordering::Relaxed);
             let want = watch.want.lock().unwrap().clone();
             let gw = if watch.use_gateway.load(Ordering::Relaxed) { server::gateway() } else { None };
@@ -1185,10 +1335,8 @@ fn watch_server(current: Arc<Current>, fast: Arc<AtomicBool>, watch: Arc<Watch>)
             let models = gw.and_then(server::gateway_models).unwrap_or_default();
             let h = server::health(ep.server());
             let ram = gw.and_then(server::gateway_ram);
-            #[allow(clippy::let_unit_value)]
-            let apps = image_apps::poll(gw);
             later(move |a| {
-                image_apps::seen(a, apps);
+                addons::keep(a);
                 a.ram_free = ram;
                 on_health(a, Some(ep), h, gw, models);
             });
@@ -1226,6 +1374,7 @@ fn on_health(a: &mut App, ep: Option<Endpoint>, h: Health, gw: Option<u16>, mode
         choices::sync_models(a);
     }
     if models_changed {
+        choices::fetch_sizes(a);
         extensions::sync(a);
     }
     if h.up {
@@ -1307,7 +1456,7 @@ fn banner(a: &App, kind: &str, text: &str) {
 /// Show a note in the status line for a few seconds.
 fn flash(a: &mut App, text: &str) {
     a.ui.global::<Bridge>().set_status_text(text.into());
-    a.flash.start(slint::TimerMode::SingleShot, Duration::from_secs(4), || app(refresh_status));
+    a.flash.start(slint::TimerMode::SingleShot, Duration::from_secs(4), seats::seated(|| app(refresh_status)));
 }
 
 fn copied(a: &mut App, ok: bool) {
@@ -1485,6 +1634,10 @@ fn busy(a: &App) -> bool {
 
 /// The message box: slash commands, or a message (with any attached pictures).
 fn send(a: &mut App, text: &str) -> bool {
+    if seats::busy_elsewhere(a.session.id) {
+        flash(a, "This chat is being answered on another device. Wait for that first");
+        return false;
+    }
     let raw = text;
     let text = text.trim();
     trace!("send");
@@ -1493,8 +1646,11 @@ fn send(a: &mut App, text: &str) -> bool {
             return sent;
         }
     }
-    if a.closing || busy(a) || a.ui.global::<Bridge>().get_screen().as_str() != "chat" {
+    if a.closing || a.ui.global::<Bridge>().get_screen().as_str() != "chat" {
         return false;
+    }
+    if busy(a) {
+        return get_in_line(a, text);
     }
     // a command only counts with its slash as the very first character (as the box shows it in blue)
     let ext = extensions::commands(a);
@@ -1594,7 +1750,7 @@ fn send(a: &mut App, text: &str) -> bool {
     a.made = 0;
     a.onward = 0;
     a.run_denied = false;
-    image_apps::new_turn(a);
+    addons::new_turn(a);
     if a.mode == Mode::Saved {
         save_current(a);
     }
@@ -1602,6 +1758,102 @@ fn send(a: &mut App, text: &str) -> bool {
     let b = a.ui.global::<Bridge>();
     b.set_scroll_end(b.get_scroll_end() + 1);
     true
+}
+
+/// A reply is still coming: the message waits its turn.
+fn get_in_line(a: &mut App, text: &str) -> bool {
+    if a.session.compose != Compose::Chat || text.starts_with('/') || a.stage.is_on() {
+        flash(a, "Wait for this to finish (or stop it) first");
+        return false;
+    }
+    if media::working(a) {
+        flash(a, "A recording is still being read…");
+        return false;
+    }
+    if text.is_empty() && a.attachments.is_empty() && a.clips.is_empty() {
+        return false;
+    }
+    let q = Queued { id: seats::number(), text: SecureText::from_str(text), images: std::mem::take(&mut a.attachments), media: media::take(a) };
+    a.queue.push(q);
+    a.queue_waits = false;
+    sync_queue(a);
+    sync_composer(a);
+    true
+}
+
+fn sync_queue(a: &mut App) {
+    let l: Vec<QueueItem> = a.queue.iter().map(|q| QueueItem { id: q.id.to_string().into(), text: q.text.as_str().into(), more: (q.images.len() + q.media.len()) as i32 }).collect();
+    let b = a.ui.global::<Bridge>();
+    b.set_queue(ModelRc::new(VecModel::from(l)));
+    b.set_queue_waits(a.queue_waits);
+    a.remote_dirty = true;
+}
+
+/// The reply is over: the next message in line goes. (After one that was stopped or failed they wait for a click.)
+fn next_in_line(a: &mut App, went_well: bool) {
+    if a.queue.is_empty() || busy(a) || a.closing {
+        return;
+    }
+    if !went_well && !std::mem::take(&mut a.send_now) {
+        a.queue_waits = true;
+        sync_queue(a);
+        return;
+    }
+    a.send_now = false;
+    if a.session.compose != Compose::Chat {
+        return;
+    }
+    let q = a.queue.remove(0);
+    // (what's in the box now stays there)
+    let box_pictures = std::mem::replace(&mut a.attachments, q.images);
+    let box_clips = std::mem::take(&mut a.clips);
+    let said = std::mem::replace(&mut a.speaking, q.media);
+    if send(a, q.text.as_str()) {
+        a.queue_waits = false;
+        a.attachments = box_pictures;
+        a.speaking = said;
+    } else {
+        // (it couldn't go: it keeps its place, and the banner says why)
+        let images = std::mem::replace(&mut a.attachments, box_pictures);
+        let media = std::mem::replace(&mut a.speaking, said);
+        a.queue.insert(0, Queued { images, media, ..q });
+        a.queue_waits = true;
+    }
+    a.clips = box_clips;
+    sync_queue(a);
+    sync_composer(a);
+}
+
+/// One in line is sent now: what's being written stops for it.
+fn queue_now(a: &mut App, id: u64) {
+    let Some(i) = a.queue.iter().position(|q| q.id == id) else { return };
+    let q = a.queue.remove(i);
+    a.queue.insert(0, q);
+    a.queue_waits = false;
+    if busy(a) {
+        a.send_now = true;
+        stop(a);
+        sync_queue(a);
+    } else {
+        next_in_line(a, true);
+    }
+}
+
+/// Take one out of the line (`back`: into the message box, to change it).
+fn queue_drop(a: &mut App, id: u64, back: bool) {
+    let Some(i) = a.queue.iter().position(|q| q.id == id) else { return };
+    let q = a.queue.remove(i);
+    if back {
+        a.attachments.extend(q.images);
+        for m in &q.media {
+            media::put(a, m);
+        }
+        let b = a.ui.global::<Bridge>();
+        b.set_fill_composer(q.text.as_str().into());
+        b.set_fill_gen(b.get_fill_gen() + 1);
+    }
+    sync_queue(a);
+    sync_composer(a);
 }
 
 /// Drop message `i` and everything after it (it's being asked anew).
@@ -1625,7 +1877,7 @@ fn cut_from(a: &mut App, i: usize) {
 }
 
 /// Answer the last message again: what came after it goes.
-fn answer_again(a: &mut App, i: usize, from_phone: bool) {
+fn answer_again(a: &mut App, i: usize) {
     if busy(a) || a.closing || a.session.compose != Compose::Chat {
         return;
     }
@@ -1635,9 +1887,9 @@ fn answer_again(a: &mut App, i: usize, from_phone: bool) {
         return;
     }
     cut_from(a, q + 1);
-    (a.rounds, a.made, a.onward, a.from_phone) = (0, 0, 0, from_phone);
+    (a.rounds, a.made, a.onward) = (0, 0, 0);
     a.run_denied = false;
-    image_apps::new_turn(a);
+    addons::new_turn(a);
     start_stream(a, Purpose::Reply);
     let b = a.ui.global::<Bridge>();
     b.set_scroll_end(b.get_scroll_end() + 1);
@@ -1702,7 +1954,8 @@ fn start_stream(a: &mut App, purpose: Purpose) {
     media::fit(&mut snapshot, sees, hears);
     let offer = if purpose == Purpose::Reply { extensions::offer(a) } else { tools::Offer::default() };
     if purpose == Purpose::Reply {
-        let voice = extensions::voice_model(a, None).filter(|_| a.session.talk && extensions::can_speak(a)).map(|v| voices::backend(&v));
+        let speaker = extensions::voice_model(a, None).filter(|_| extensions::can_speak(a));
+        let voice = speaker.as_deref().filter(|_| a.session.talk).map(voices::backend);
         // (what was written before in a way this voice can't say isn't shown as an example: its own lines, and in the
         // theater the other one's too)
         if let Some(v) = voice {
@@ -1717,12 +1970,35 @@ fn start_stream(a: &mut App, purpose: Purpose) {
             if !snapshot.system_prompt.is_empty() {
                 snapshot.system_prompt.push_str("\n\n");
             }
-            snapshot.system_prompt.push_str(&voices::note(voice, a.stage.is_on(), &a.settings.ext.talk_notes));
+            snapshot.system_prompt.push_str(&voices::note(speaker.as_deref(), a.stage.is_on(), &a.settings.ext.talk_notes));
+        } else if let Some(v) = speaker.as_deref().filter(|_| extensions::knows_voice(a) && !a.stage.is_on()) {
+            // (switched on for this chat or its agent: how to write for that voice, in replies that are read aloud or in
+            // the clips it can make)
+            let aloud = talk::spoken(a);
+            let rule = voices::rule(v, &a.settings.ext.talk_notes);
+            if !rule.trim().is_empty() && (aloud || offer.speech) {
+                if !snapshot.system_prompt.is_empty() {
+                    snapshot.system_prompt.push_str("\n\n");
+                }
+                snapshot.system_prompt.push_str(if aloud { "Your replies are read aloud by a voice model. " } else { "About the text you give to the speak_aloud tool, not your other replies: " });
+                snapshot.system_prompt.push_str(rule.trim());
+            }
         }
     }
     preload::used(a, &model);
-    let more = if offer.apps { image_apps::tools(a) } else { Vec::new() };
+    let more = if offer.apps { addons::tools(a) } else { Vec::new() };
+    let about = if more.is_empty() { String::new() } else { addons::note(a) };
+    if !about.is_empty() {
+        if !snapshot.system_prompt.is_empty() {
+            snapshot.system_prompt.push_str("\n\n");
+        }
+        snapshot.system_prompt.push_str(&about);
+    }
+    if purpose == Purpose::Reply {
+        snapshot.system_prompt = a.settings.lead(&snapshot.system_prompt);
+    }
     let helpers = if offer.sub { subagents::list(a) } else { Vec::new() };
+    let flows = if offer.image { extensions::flows_for_model(a) } else { Default::default() };
     // a picture or voice model of ours may be in the way (when the chat's model comes back by itself, that thread
     // sees to it)
     swap::forget(a);
@@ -1732,7 +2008,7 @@ fn start_stream(a: &mut App, purpose: Purpose) {
         snapshot.thinking = Thinking { effort: Effort::Off, budget_tokens: None };
     }
     let backend = a.backend.clone();
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let result = {
             if let Some(room) = room {
                 swap::make_room(&room, &model, &|| cancel.is_cancelled(), &|_| {});
@@ -1741,6 +2017,9 @@ fn start_stream(a: &mut App, purpose: Purpose) {
             let mut req = snapshot.request(&model, dialect, &system, offer);
             req.sampling = sampling;
             req.switches = switches;
+            if offer.image {
+                req.tools = tools::with_flows(&req.tools, &flows.0, &flows.1);
+            }
             if offer.sub {
                 req.tools = tools::with_subagents(&req.tools, &helpers);
             }
@@ -1785,7 +2064,7 @@ fn start_stream(a: &mut App, purpose: Purpose) {
     b.set_speed_text("".into());
     b.set_can_clear(true);
     b.set_can_compact(false);
-    a.pump.start(slint::TimerMode::Repeated, Duration::from_millis(60), || app(pump));
+    a.pump.start(slint::TimerMode::Repeated, Duration::from_millis(60), seats::seated(|| app(pump)));
 }
 
 impl App {
@@ -1953,6 +2232,7 @@ fn finish(a: &mut App, result: Result<StreamStats, ApiError>) {
     refresh_status(a);
     theater::turn_over(a, result.is_ok());
     talk::turn_over(a);
+    next_in_line(a, result.is_ok());
 }
 
 /// A reply (with its searches) is over.
@@ -2226,7 +2506,7 @@ fn attach_paths(a: &mut App, paths: Vec<PathBuf>) {
         return banner(a, "error", "This chat's model can't read pictures.");
     }
     flash(a, "Preparing pictures…");
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let results: Vec<Result<Picture, String>> = paths.iter().map(|p| attach::from_path(p)).collect();
         later(move |a| add_pictures(a, results));
     });
@@ -2300,7 +2580,10 @@ fn cancel_turn(a: &mut App) -> (bool, bool) {
 fn reset_chat(a: &mut App) {
     extensions::reset(a);
     theater::reset(a);
-    extensions::listen(a, None);
+    extensions::stop_reading(a);
+    a.queue.clear();
+    a.queue_waits = false;
+    sync_queue(a);
     a.editing = None;
     a.said.clear();
     a.ui.global::<Bridge>().set_big_picture(Default::default());
@@ -2366,7 +2649,7 @@ fn clear(a: &mut App, closing: bool) {
     // our own cancelled request needs a moment to end (Strata notices the closed socket at its next token)
     let grace = Duration::from_secs(if was_streaming { 25 } else { 2 });
     trace!("clear: closing={closing} streaming={was_streaming} loading={was_loading} models={}", used.len());
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let out = unload_all(used, gw, grace, None, was_loading);
         later(move |a| unloaded(a, out, closing));
     });
@@ -2494,7 +2777,7 @@ fn unload_later(a: &mut App) {
     } else {
         banner(a, "waiting", "The model will be unloaded as soon as the other app is done.");
     }
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let out = unload_all(used, gw, Duration::from_secs(30 * 60), Some(cancel), false);
         later(move |a| unloaded(a, out, closing));
     });
@@ -2509,9 +2792,11 @@ fn request_close(a: &mut App) {
     }
     a.closing = true;
     let _ = a.ui.hide();
+    let _ = slint::invoke_from_event_loop(seats::close_all);
     for r in a.remote.take().into_iter().chain(a.lan.take()) {
         r.stop();
     }
+    friends::shut(a);
     a.hub.wipe();
     talk::mic_off(a);
     voices::stop(a);
@@ -2626,8 +2911,10 @@ fn vault_setup(a: &mut App, prot: &str, p1: &str, p2: &str) {
     b.set_setup_error("".into());
     b.set_working(true);
     let change = b.get_setup_change();
+    // (every file is about to change: nobody else has them open meanwhile)
+    let _ = slint::invoke_from_event_loop(seats::close_all);
     let existing = if change { a.vault.take() } else { None };
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let dir = vault::vault_dir();
         let pass_str = pass.as_ref().map(|p| p.as_str());
         let result = match existing {
@@ -2683,7 +2970,7 @@ fn unlock(a: &mut App, pass: &str) {
     b.set_working(true);
     b.set_unlock_error("".into());
     let pass = SecureText::from_str(pass);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = Vault::unlock(&vault::vault_dir(), Some(pass.as_str()));
         drop(pass);
         later(move |a| {
@@ -2720,6 +3007,7 @@ fn save_current(a: &mut App) {
         let text = format!("Couldn't save this chat ({e:?}).");
         banner(a, "error", &text);
     }
+    seats::chats_changed(Some(a.session.id), false);
     refresh_chats(a);
 }
 
@@ -2743,6 +3031,11 @@ fn parse_id(s: &str) -> Option<ChatId> {
 }
 
 fn new_chat(a: &mut App) {
+    new_chat_at(a, a.session.folder);
+}
+
+/// (`folder`: 0 for outside any)
+fn new_chat_at(a: &mut App, folder: u64) {
     if busy(a) {
         flash(a, "Wait for the reply to finish (or stop it) first");
         return;
@@ -2750,6 +3043,9 @@ fn new_chat(a: &mut App) {
     save_current(a);
     reset_chat(a);
     banner(a, "", "");
+    if folder != 0 {
+        folders::stay_in(a, folder);
+    }
     refresh_chats(a);
     refresh_status(a);
 }
@@ -2797,7 +3093,10 @@ fn open_chat(a: &mut App, id: &str) {
 /// Another session is in place: show it, with its own model and agent.
 fn show_session(a: &mut App) {
     a.open_thoughts.clear();
-    extensions::listen(a, None);
+    extensions::stop_reading(a);
+    a.queue.clear();
+    a.queue_waits = false;
+    sync_queue(a);
     a.editing = None;
     a.said.clear();
     if a.session.compose == Compose::Chat {
@@ -2841,13 +3140,29 @@ fn confirm_delete(a: &mut App) {
     if let Some(v) = a.vault.as_mut() {
         let _ = v.delete(id);
     }
+    seats::chats_changed(Some(id), true);
     flash(a, "Chat deleted");
     refresh_chats(a);
     refresh_status(a);
 }
 
+/// A device's saved chats while the window's are locked: they open with the password, there too.
+fn stay_locked(a: &mut App, usable: bool) {
+    let b = a.ui.global::<Bridge>();
+    if usable || !Vault::exists_in(&vault::vault_dir()) {
+        open_vault(a);
+        return;
+    }
+    b.set_unlock_hint(if Vault::has_password(&vault::vault_dir()) { "Your saved chats are locked." } else { "Your saved chats are locked. Unlock them on the PC." }.into());
+    screen(a, "unlock");
+}
+
 /// Forget the key and every chat in memory until the passphrase is typed again.
 fn lock(a: &mut App) {
+    if a.seat == seats::WINDOW {
+        // (the devices' copies of the key go too)
+        let _ = slint::invoke_from_event_loop(seats::close_all);
+    }
     cancel_turn(a);
     save_current(a);
     a.session.wipe();
@@ -2908,10 +3223,11 @@ fn set_search(a: &mut App, on: bool) {
     sync_composer(a);
 }
 
-/// Make sure SearXNG answers (starting the containers if needed).
+/// Get the search engine ready (starting the containers if it's the Docker one).
 fn ensure_search(a: &mut App) {
     a.search_idle.stop();
-    if a.search != SearchState::Off {
+    // (when the built-in engine stands in, turning Web on tries the picked one again)
+    if a.search == SearchState::Starting || (a.search == SearchState::On && !search::standing_in()) {
         return;
     }
     if let Err(e) = search::check_route(&a.settings) {
@@ -2922,9 +3238,11 @@ fn ensure_search(a: &mut App) {
     }
     a.search = SearchState::Starting;
     a.search_used = true;
+    a.search_turn += 1;
+    let turn = a.search_turn;
     sync_composer(a);
     let s = a.settings.clone();
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         // (always through `compose up`: quick when the stack already runs as configured, and it puts a stack
         // left running with another route right)
         let r = {
@@ -2934,6 +3252,9 @@ fn ensure_search(a: &mut App) {
                 }
                 let msg = msg.to_string();
                 later(move |a| {
+                    if a.search_turn != turn {
+                        return;
+                    }
                     a.ui.global::<Bridge>().set_search_status(msg.as_str().into());
                     if !busy(a) {
                         a.ui.global::<Bridge>().set_status_text(msg.into());
@@ -2941,17 +3262,46 @@ fn ensure_search(a: &mut App) {
                 });
             })
         };
-        later(move |a| search_started(a, r));
+        later(move |a| {
+            if a.search_turn == turn {
+                search_started(a, r);
+            } else if a.settings.engine != s.engine {
+                // (another engine was picked while this one was starting)
+                search::stop_later(s.engine);
+            }
+        });
     });
 }
 
-fn search_started(a: &mut App, r: Result<(), String>) {
+/// What searches now, in a few words.
+fn search_via(s: &Settings) -> String {
+    match s.engine {
+        Engine::Docker => format!("SearXNG in Docker · {}", s.route.label()),
+        e if s.route == Route::Direct => e.label().to_string(),
+        e => format!("{} · {}", e.label(), s.route.label()),
+    }
+}
+
+/// The picked engine didn't answer in the middle of a chat, and the built-in one did.
+fn stood_in(a: &mut App) {
+    let t = format!("{} didn't answer, so built-in search was used.", a.settings.engine.label());
+    a.ui.global::<Bridge>().set_search_status(t.as_str().into());
+    flash(a, &t);
+}
+
+fn search_started(a: &mut App, r: Result<Option<String>, String>) {
+    search::stand_in(matches!(r, Ok(Some(_))));
     trace!("search started: {}", r.as_ref().err().map(String::as_str).unwrap_or("ok"));
     match r {
-        Ok(()) => {
+        Ok(why) => {
             a.search = SearchState::On;
-            a.ui.global::<Bridge>().set_search_status(format!("Private search is running ({}).", a.settings.route.label()).into());
-            flash(a, &format!("Web search is on · {}", a.settings.route.label()));
+            let via = search_via(&a.settings);
+            let status = match &why {
+                Some(e) => format!("Using built-in search for now. {e}"),
+                None => format!("Web search is ready ({via})."),
+            };
+            a.ui.global::<Bridge>().set_search_status(status.as_str().into());
+            flash(a, &if why.is_some() { status } else { format!("Web search is on · {via}") });
             if !a.session.search {
                 search_maybe_idle(a);
             }
@@ -2972,26 +3322,54 @@ fn search_maybe_idle(a: &mut App) {
     if a.session.search || a.search != SearchState::On {
         return;
     }
-    a.search_idle.start(slint::TimerMode::SingleShot, Duration::from_secs(90), || {
+    a.search_idle.start(slint::TimerMode::SingleShot, Duration::from_secs(90), seats::seated(|| {
         app(|a| {
             if !a.session.search && a.search == SearchState::On {
-                search::stop_later();
+                search::stop_later(a.settings.engine);
                 a.search = SearchState::Off;
-                a.ui.global::<Bridge>().set_search_status("Private search is stopped (it starts again when a chat turns Web on).".into());
+                let t = if a.settings.engine == Engine::Docker { "Private search is stopped (it starts again when a chat turns Web on)." } else { "" };
+                a.ui.global::<Bridge>().set_search_status(t.into());
                 sync_composer(a);
             }
         })
-    });
+    }));
 }
 
 fn restart_search_if_on(a: &mut App) {
-    if a.search == SearchState::On {
+    if a.search != SearchState::Off {
         a.search = SearchState::Off;
+        // (a start still under way no longer counts)
+        a.search_turn += 1;
         if a.session.search {
             ensure_search(a);
         } else {
-            search::stop_later();
+            search::stop_later(a.settings.engine);
         }
+    }
+}
+
+fn set_engine(a: &mut App, e: Engine) {
+    let before = a.settings.engine;
+    if before == e {
+        return;
+    }
+    a.settings.engine = e;
+    let _ = a.settings.save();
+    a.ui.global::<Bridge>().set_search_status("".into());
+    sync_settings(a);
+    if a.search != SearchState::Off {
+        search::stop_later(before);
+    }
+    restart_search_if_on(a);
+    sync_composer(a);
+}
+
+fn engine_note(e: Engine) -> &'static str {
+    match e {
+        Engine::Docker => "Your own SearXNG, which asks many search engines.\nThe most private. Needs Docker Desktop.\nPages are read inside the container.",
+        Engine::Own => "A SearXNG you run on another PC or server.\nIts settings must allow JSON.\nPages are read by this app.",
+        Engine::Key => "Exa, Tavily or Brave Search, with your own key.\nReliable, but searches are tied to your account there.\nPages are read by this app.",
+        Engine::BuiltIn => "Nothing to install and no key.\nAsks Exa, then DuckDuckGo. They may limit how often.\nPages are read by this app.",
     }
 }
 
@@ -3000,7 +3378,7 @@ fn route_note(r: Route) -> &'static str {
         Route::Direct => "Search engines see this PC's internet address,\nor your VPN's if the whole PC uses one.\nThe fastest.",
         Route::Tor => "Search engines see a Tor address, never yours.\nSlower. Some engines refuse Tor, the others still answer.",
         Route::Vpn => "Uses your own WireGuard VPN, in a container (gluetun).\nIf the VPN drops, searches stop. Nothing goes around it.",
-        Route::Proxy => "A SOCKS5 or HTTP proxy, such as your VPN provider's.\nsocks5h:// also looks up names through the proxy.\nFor a proxy on this PC, use host.docker.internal.",
+        Route::Proxy => "A SOCKS5 or HTTP proxy, such as your VPN provider's.\nsocks5h:// also looks up names through the proxy.\nFor a proxy on this PC with Docker, use host.docker.internal.",
     }
 }
 
@@ -3028,7 +3406,19 @@ fn sync_settings(a: &mut App) {
     b.set_lan_url(a.lan.as_ref().map(|r| r.url.as_str()).unwrap_or("").into());
     b.set_lan_print(a.lan.as_ref().map(|r| r.print.as_str()).unwrap_or("").into());
     b.set_lan_firewall(firewall_command().into());
-    b.set_route_options(ModelRc::new(VecModel::from(Route::ALL.iter().map(|r| slint::SharedString::from(r.label())).collect::<Vec<_>>())));
+    b.set_engine_options(ModelRc::new(VecModel::from(Engine::ALL.iter().map(|e| slint::SharedString::from(e.label())).collect::<Vec<_>>())));
+    b.set_engine(s.engine.label().into());
+    b.set_engine_note(engine_note(s.engine).into());
+    b.set_search_via(search_via(s).into());
+    b.set_search_fallback(s.search_fallback);
+    b.set_search_can_fall_back(!matches!(s.route, Route::Tor | Route::Vpn));
+    b.set_search_key_for(search::key_service().unwrap_or("").into());
+    if b.get_searxng().as_str() != s.searxng {
+        b.set_searxng(s.searxng.as_str().into());
+    }
+    // (Tor and the VPN are containers)
+    let routes = Route::ALL.iter().filter(|r| s.engine == Engine::Docker || matches!(r, Route::Direct | Route::Proxy));
+    b.set_route_options(ModelRc::new(VecModel::from(routes.map(|r| slint::SharedString::from(r.label())).collect::<Vec<_>>())));
     b.set_route(s.route.label().into());
     b.set_route_note(route_note(s.route).into());
     if b.get_proxy().as_str() != s.proxy {
@@ -3039,7 +3429,16 @@ fn sync_settings(a: &mut App) {
     b.set_remote_chats(s.remote_chats);
     b.set_code_mode(if s.remote_no_code { "Off" } else if s.remote_use_own_code { "My own code" } else { "New each start" }.into());
     b.set_guests(s.guests);
+    if b.get_version().is_empty() {
+        b.set_version(env!("CARGO_PKG_VERSION").into());
+    }
+    b.set_advanced(s.advanced);
+    b.set_before_on(s.before_on);
+    if b.get_before().as_str() != s.before {
+        b.set_before(s.before.as_str().into());
+    }
     b.set_guest_max(s.guest_max.to_string().into());
+    friends::sync(a);
     b.set_preload(s.preload);
     b.set_preload_secs(s.preload_secs.to_string().into());
     b.set_app_icon(s.icon.as_str().into());
@@ -3087,8 +3486,8 @@ fn set_remote(a: &mut App, on: bool) {
         return;
     }
     let started = remote::tailnet().and_then(|net| {
-        let cmd: Box<dyn Fn(remote::Command) + Send + Sync> = Box::new(|c| later(move |a| remote_command(a, c)));
-        remote::Remote::start(net, a.settings.remote_port, a.settings.remote_own_devices, a.settings.remote_https, shared_secret(a), a.hub.clone(), a.guests.clone(), cmd)
+        let cmd = remote_door();
+        remote::Remote::start(net, a.settings.remote_port, a.settings.remote_own_devices, a.settings.remote_https, shared_secret(a), a.guests.clone(), cmd)
     });
     match started {
         Ok(r) => {
@@ -3099,7 +3498,6 @@ fn set_remote(a: &mut App, on: bool) {
             a.settings.remote = true;
             let _ = a.settings.save();
             sync_guests(a);
-            watch_remote(a);
         }
         Err(e) => {
             b.set_remote_error(e.into());
@@ -3108,31 +3506,80 @@ fn set_remote(a: &mut App, on: bool) {
     sync_settings(a);
 }
 
-/// Keep the page's copy of the chat up to date.
+/// What the remote page asks goes to the seat of the device that asked, on the window's thread.
+fn remote_door() -> Box<dyn Fn(u32, remote::Command) + Send + Sync> {
+    use remote::Command as C;
+    Box::new(|seat, c| {
+        let _ = slint::invoke_from_event_loop(move || match c {
+            C::Sit(d, tx) => {
+                seats::sit(&d);
+                let _ = tx.send(());
+            }
+            // (another chat or page, while this one is busy: it goes on by itself)
+            C::New => {
+                let mut folder = 0;
+                seats::within(seat, || app(|a| folder = if a.mode == Mode::Saved { a.session.folder } else { 0 }));
+                let s = seats::step_aside(seat);
+                seats::within(s, || {
+                    app(|a| {
+                        remote_command(a, C::New);
+                        // (beside one that's still being answered, too, it starts in the same folder)
+                        if s != seat && folder != 0 && a.session.folder != folder {
+                            folders::stay_in(a, folder);
+                            a.remote_dirty = true;
+                        }
+                    })
+                });
+            }
+            C::Compose(p) => {
+                if !seats::go_to_page(seat, &p) {
+                    let s = seats::step_aside(seat);
+                    seats::within(s, || app(|a| remote_command(a, C::Compose(p))));
+                }
+            }
+            C::Own(ask, safe, tx) => phone::answer(seat, ask, safe, tx),
+            c => seats::within(seat, || {
+                app(|a| {
+                    remote_command(a, c);
+                    if a.remote_dirty {
+                        publish_remote(a);
+                    }
+                })
+            }),
+        });
+    })
+}
+
+/// Keep the copy of this seat's chat that its device sees up to date.
 fn watch_remote(a: &mut App) {
     a.remote_dirty = true;
     a.remote_pics_dirty = true;
     publish_remote(a);
-    a.remote_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), || {
+    a.remote_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), seats::seated(|| {
         app(|a| {
             if a.remote_dirty {
                 publish_remote(a);
             }
-            let n = a.guests.count() as i32;
-            let b = a.ui.global::<Bridge>();
-            if b.get_guest_count() != n {
-                b.set_guest_count(n);
-            }
         })
-    });
+    }));
 }
 
-/// Neither way in is open anymore: the page's copy goes.
+/// (the window's: how many visitors there are)
+fn count_guests(a: &mut App) {
+    let n = a.guests.count() as i32;
+    let b = a.ui.global::<Bridge>();
+    if b.get_guest_count() != n {
+        b.set_guest_count(n);
+    }
+}
+
+/// Neither way in is open anymore: guests and the devices' seats go.
 fn nobody_watches(a: &mut App) {
     if a.remote.is_none() && a.lan.is_none() {
-        a.hub.wipe();
-        a.guests.close();
-        a.remote_timer.stop();
+        if !a.friends.is_open() {
+            a.guests.close();
+        }
+        let _ = slint::invoke_from_event_loop(seats::close_all);
     }
 }
 
@@ -3141,14 +3588,13 @@ fn set_lan(a: &mut App, on: bool) {
     let b = a.ui.global::<Bridge>();
     b.set_lan_error("".into());
     if on && a.lan.is_none() {
-        let cmd: Box<dyn Fn(remote::Command) + Send + Sync> = Box::new(|c| later(move |a| remote_command(a, c)));
-        match remote::Remote::start_lan(a.settings.remote_port, a.settings.lan_https, shared_secret(a), a.hub.clone(), a.guests.clone(), cmd) {
+        let cmd = remote_door();
+        match remote::Remote::start_lan(a.settings.remote_port, a.settings.lan_https, shared_secret(a), a.guests.clone(), cmd) {
             Ok(r) => {
                 #[cfg(feature = "trace")]
                 trace!("lan on, code {}", r.code().unwrap_or_else(|| "(own)".into()));
                 a.lan = Some(r);
                 sync_guests(a);
-                watch_remote(a);
             }
             Err(e) => b.set_lan_error(e.into()),
         }
@@ -3207,6 +3653,9 @@ fn new_secret(a: &App, s: remote::Secret) {
 /// Save the user's own pairing code (as a hash). True when saved.
 fn set_guests(a: &mut App, on: bool) {
     a.settings.guests = on;
+    if !on {
+        friends::set_on(a, false);
+    }
     if on && a.settings.guest_models.is_empty() && a.settings.guest_agents.is_empty() {
         // something to start with: this chat's model
         a.settings.guest_models.push(a.endpoint.preset.clone());
@@ -3234,7 +3683,7 @@ fn sync_guests(a: &mut App) {
     let name_of = |id: &str| texts.iter().find(|t| t.0 == id).map(|t| t.1.clone()).unwrap_or_else(|| id.to_string());
     b.set_guest_models(ModelRc::new(VecModel::from(models)));
     b.set_guest_agents(ModelRc::new(VecModel::from(agents.iter().map(|g| check(&g.id, &g.name, &if g.model.is_empty() { "any allowed model".to_string() } else { format!("always {}", name_of(&g.model)) }, a.settings.guest_agents.contains(&g.id))).collect::<Vec<_>>())));
-    let on = a.settings.guests && (a.remote.is_some() || a.lan.is_some()) && !a.closing;
+    let on = a.settings.guests && (a.remote.is_some() || a.lan.is_some() || a.friends.is_open()) && !a.closing;
     let mut r = guests::Rules { on, max: a.settings.guest_max as usize, color: a.settings.color.clone(), ..Default::default() };
     if on {
         r.models = a.settings.guest_models.iter().filter_map(|id| texts.iter().find(|t| t.0 == *id).cloned()).collect();
@@ -3322,7 +3771,7 @@ fn set_own_code(a: &mut App, code: &str) -> bool {
 
 fn remote_command(a: &mut App, c: remote::Command) {
     use remote::Command;
-    if (a.remote.is_none() && a.lan.is_none()) || a.closing {
+    if a.closing {
         return;
     }
     let on_chat = a.ui.global::<Bridge>().get_screen().as_str() == "chat";
@@ -3344,8 +3793,9 @@ fn remote_command(a: &mut App, c: remote::Command) {
             if let Some(i) = replace.filter(|i| !busy(a) && a.session.messages.get(*i).is_some_and(|m| m.role == Role::User)) {
                 a.editing = Some(i);
             }
-            a.from_phone = true;
             send(a, &text);
+            // (the page showed it already: it hears either way what became of it)
+            a.remote_dirty = true;
         }
         Command::New => {
             if busy(a) || a.session.messages.is_empty() {
@@ -3355,7 +3805,7 @@ fn remote_command(a: &mut App, c: remote::Command) {
                 clear(a, false);
             }
         }
-        Command::Again(i) => answer_again(a, i, true),
+        Command::Again(i) => answer_again(a, i),
         // (only what the page lists)
         Command::Model(id) => {
             if a.ui.global::<Bridge>().get_model_items().iter().any(|m| m.id == id.as_str()) {
@@ -3372,7 +3822,19 @@ fn remote_command(a: &mut App, c: remote::Command) {
                 talk::set_chat_voice(a, &id);
             }
         }
-        Command::Listen(i) => extensions::listen(a, i),
+        Command::Listen(Some(i)) => extensions::toggle_reading(a, i),
+        Command::Listen(None) => {
+            extensions::stop_reading(a);
+        }
+        Command::Heard(turn) => a.hub.heard(turn),
+        Command::Talk(on) => talk::set_talk(a, on),
+        Command::Aloud(on) => {
+            a.aloud = on;
+            if !on && !a.session.talk {
+                extensions::stop_reading(a);
+            }
+            a.remote_dirty = true;
+        }
         Command::Hear(sound, tx) => match clip::playable(sound) {
             Ok(wav) => hearing::once(a, clip::mono(&wav, sound::MIC_RATE), move |_, r| {
                 let _ = tx.send(r);
@@ -3383,13 +3845,20 @@ fn remote_command(a: &mut App, c: remote::Command) {
         },
         Command::Compose(c) => pages::go(a, Compose::from_key(&c)),
         Command::Create(on) => extensions::set_create(a, on),
-        Command::Allow(ask, yes) => image_apps::phone_answer(a, ask, yes),
-        Command::Stop => stop(a),
-        Command::Own(ask, tx) => {
-            let v = phone::answer(a, &ask);
-            let _ = tx.send(v);
-            a.remote_dirty = true;
+        Command::KnowsVoice(on) => extensions::set_knows_voice(a, on),
+        Command::Allow(ask, yes) => addons::phone_answer(a, ask, yes),
+        Command::Queue(what, id) => match what.as_str() {
+            "now" => queue_now(a, id),
+            "edit" => queue_drop(a, id, true),
+            _ => queue_drop(a, id, false),
+        },
+        Command::Stop => {
+            // (a reply being read for the phone stops with it)
+            extensions::stop_reading(a);
+            stop(a);
         }
+        // (these never get here: see `remote_door`)
+        Command::Own(..) | Command::Sit(..) => {}
         Command::Compact => {
             compact(a, "");
         }
@@ -3409,7 +3878,7 @@ fn remote_command(a: &mut App, c: remote::Command) {
         }
         Command::Attach(bytes, ..) => {
             if can_attach(a) {
-                std::thread::spawn(move || {
+                crate::seats::spawn(move || {
                     let r = attach::from_bytes(bytes.as_bytes());
                     drop(bytes);
                     later(move |a| add_pictures(a, vec![r]));
@@ -3453,13 +3922,17 @@ fn media_id(b: &SecureBuf) -> String {
 fn publish_remote(a: &mut App) {
     use serde_json::json;
     a.remote_dirty = false;
-    if a.remote.is_none() && a.lan.is_none() {
+    if a.seat == seats::WINDOW {
         return;
     }
     let on_chat = a.ui.global::<Bridge>().get_screen().as_str() == "chat";
     if !on_chat {
-        // locked or being set up: the page shows nothing
-        a.hub.publish(SecureBuf::new(), Some(Vec::new()));
+        // locked or being set up: all the page can do is unlock it
+        let b = a.ui.global::<Bridge>();
+        let v = json!({"locked": true, "hint": b.get_unlock_hint().as_str(), "error": b.get_unlock_error().as_str(), "working": b.get_working(), "colors": look::page_colors(&a.settings.color)});
+        let mut out = SecureBuf::with_capacity(1024);
+        let _ = serde_json::to_writer(&mut out, &v);
+        a.hub.publish("", out, &[], Some(Vec::new()));
         return;
     }
     let pics_changed = std::mem::take(&mut a.remote_pics_dirty);
@@ -3477,13 +3950,11 @@ fn publish_remote(a: &mut App) {
         let streaming = row_streaming(a, i);
         // (a reply's own reading stays here: the page has no use for it, and copies would add up)
         let clip = m.clip.as_ref().filter(|_| !streaming && !m.is_reading()).map(|c| json!({"id": add("audio/wav", &c.wav), "label": c.label()}));
-        // (but the one it asked for)
-        let voice = m.clip.as_ref().filter(|_| a.listen == Some(i) && m.is_reading()).map(|c| add("audio/wav", &c.wav));
         let images: Vec<String> = m.images.iter().map(|p| add(p.mime, &p.data)).collect();
         let row = match m.role {
-            _ if subagents::is_one(m) || m.tool_name == tools::RUN || (m.made.is_some() && (m.aside.as_deref() == Some("Output") || image_apps::is_tool(&m.tool_name))) => {
+            _ if subagents::is_one(m) || m.tool_name == tools::RUN || (m.made.is_some() && (m.aside.as_deref() == Some("Output") || addons::is_tool(&m.tool_name))) => {
                 let v = ui::view(m, false, streaming);
-                json!({"role": "sub", "label": v.search.as_str(), "task": v.text.as_str(), "code": !subagents::is_one(m), "change": image_apps::is_tool(&m.tool_name), "ask": image_apps::phone_ask(a, i), "ask_title": a.ui.global::<Bridge>().get_run_ask_title().as_str(), "thinking": m.reasoning.as_str().trim(), "html": markdown::to_html(m.content.as_str()), "streaming": streaming, "note": m.note.clone().unwrap_or_default()})
+                json!({"role": "sub", "label": v.search.as_str(), "task": v.text.as_str(), "code": !subagents::is_one(m), "change": addons::is_tool(&m.tool_name), "ask": addons::phone_ask(a, i), "ask_title": a.ui.global::<Bridge>().get_run_ask_title().as_str(), "thinking": m.reasoning.as_str().trim(), "html": markdown::to_html(m.content.as_str()), "streaming": streaming, "note": m.note.clone().unwrap_or_default()})
             }
             Role::User => json!({"role": "user", "text": m.content.as_str(), "images": images, "media": m.media.iter().map(|x| json!({
                 "name": x.title(), "label": x.label(), "video": !x.frames.is_empty(), "sound": x.sound.as_ref().map(|w| add("audio/wav", w)),
@@ -3522,9 +3993,6 @@ fn publish_remote(a: &mut App) {
         if let Some(c) = clip {
             row["clip"] = c;
         }
-        if let Some(v) = voice {
-            row["voice"] = json!(v);
-        }
         if streaming && m.made.as_ref().is_some_and(|c| c.as_str().starts_with("/image")) {
             row["drawing"] = json!(true);
             row["streaming"] = json!(true);
@@ -3539,14 +4007,13 @@ fn publish_remote(a: &mut App) {
     }
     let attachments: Vec<String> = a.attachments.iter().map(|p| add(p.mime, &p.data)).collect();
     let b = a.ui.global::<Bridge>();
-    let items = |m: ModelRc<PickItem>| m.iter().map(|p| json!({"id": p.id.as_str(), "name": p.name.as_str()})).collect::<Vec<_>>();
     let dialect = a.endpoint.kind.dialect();
+    let chat_id = format!("{:x}", vault::mark(&format!("{:?}{:?}", a.session.id, a.session.compose)));
     let v = json!({
         "mode": if a.mode == Mode::Saved { "Saved" } else { "Temporary" },
         "title": if a.mode == Mode::Saved { a.session.title() } else { String::new() },
         "status": b.get_status_text().as_str(),
         "streaming": busy(a),
-        "rows": rows,
         "summary": a.session.compactions.iter().rev().find(|c| c.at == 0).map(|c| c.summary.as_str()).unwrap_or(""),
         "compacting": b.get_compacting(),
         "context_used": b.get_context_used().as_str(),
@@ -3567,17 +4034,18 @@ fn publish_remote(a: &mut App) {
         "thinking_options": Effort::ALL.into_iter().filter(|e| e.supported(dialect)).map(|e| e.label()).collect::<Vec<_>>(),
         "search": a.session.search,
         "create": a.session.create,
+        "knows_voice": extensions::knows_voice(a),
         "can_create": b.get_can_create(),
         "compose": a.session.compose.key(),
         "compose_options": b.get_compose_options().iter().map(|o| o.to_string()).collect::<Vec<_>>(),
         "switches": b.get_chat_switches().iter().map(|s| json!({"key": s.key.as_str(), "label": s.label.as_str(), "help": s.help.as_str(), "on": s.on})).collect::<Vec<_>>(),
         // (tells one chat from another, and nothing else)
-        "chat_id": format!("{:x}", vault::mark(&format!("{:?}{:?}", a.session.id, a.session.compose))),
+        "chat_id": chat_id,
         "colors": look::page_colors(&a.settings.color),
         "icon": a.settings.icon,
         "model": b.get_model_id().as_str(),
         "model_name": choices::model_label(a),
-        "models": items(b.get_model_items()),
+        "models": b.get_model_items().iter().map(|p| json!({"id": p.id.as_str(), "name": p.name.as_str(), "note": p.note.as_str()})).collect::<Vec<_>>(),
         "agent": a.agents.for_chat(&a.session.agent).id,
         "agent_name": b.get_agent_name().as_str(),
         "agents": remote_agents(a).iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
@@ -3586,17 +4054,27 @@ fn publish_remote(a: &mut App) {
         "voices": b.get_chat_voice_items().iter().filter(|p| !a.voices.sealed(&p.id) || p.id == a.session.voice.as_str()).map(|p| json!({"id": p.id.as_str(), "name": p.name.as_str()})).collect::<Vec<_>>(),
         "can_speak": extensions::can_speak(a),
         "can_hear": b.get_can_mic(),
-        "listen_failed": a.listen_failed,
+        "aloud": a.aloud,
+        "talk": a.session.talk,
+        // the reply being read here: which, whether it's still being made, and its sound so far, in parts
+        "reading": b.get_reading_index(),
+        "say": a.hub.saying(),
+        "banner": if matches!(b.get_banner().as_str(), "" | "delete") { String::new() } else { b.get_banner_text().to_string() },
+        "folder_id": if a.session.folder == 0 { String::new() } else { format!("{:016x}", a.session.folder) },
+        "folder": a.vault.as_ref().and_then(|v| v.folder(a.session.folder)).map(|f| f.name.as_str()).unwrap_or(""),
+        "queue": a.queue.iter().map(|q| json!({"id": q.id, "text": q.text.as_str(), "more": q.images.len() + q.media.len()})).collect::<Vec<_>>(),
+        "queue_waits": a.queue_waits,
+        "run_ask": b.get_run_ask(),
         "preview": if b.get_has_preview() { a.preview_no } else { 0 },
         "attach_tip": b.get_attach_tip().as_str(),
         "theater": b.get_theater(),
-        "apps": image_apps::links(a),
+        "apps": addons::links(a),
         "guest_count": a.guests.count(),
     });
     let mut out = SecureBuf::with_capacity(16 * 1024);
     let _ = serde_json::to_writer(&mut out, &v);
     drop(v);
-    a.hub.publish(out, pics_changed.then_some(pics));
+    a.hub.publish(&chat_id, out, &rows, pics_changed.then_some(pics));
 }
 
 // ---- design check: render states to PNGs without a window or a server (cargo run --features snapshot -- --snapshot dir)
@@ -3682,8 +4160,8 @@ mod snapshot {
         b.set_mic_level(0.0);
         b.set_talk(false);
         b.set_live_voice(true);
-        b.set_has_theater(cfg!(feature = "theater"));
-        b.set_theater_on(cfg!(feature = "theater") && (name.contains("theater") || name.contains("extensions")));
+        b.set_has_theater(true);
+        b.set_theater_on(name.contains("theater") || name.contains("extensions"));
         b.set_theater(false);
         b.set_th_running(false);
         b.set_has_preview(false);
@@ -3698,27 +4176,34 @@ mod snapshot {
         let pick = |id: &str, name: &str, note: &str| PickItem { id: id.into(), name: name.into(), note: note.into() };
         b.set_model_items(ModelRc::new(VecModel::from(vec![
             pick("", "QwkTray's current model", "now Qwen4 35B"),
-            pick("qwen4-35b", "Qwen4 35B", "loaded · 11 GB"),
-            pick("llama:muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B", "11 GB · unloads other models"),
+            pick("qwen4-35b", "Qwen4 35B", "loaded · 256K context · 11 GB"),
+            pick("llama:muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B", "64K context · 11 GB · unloads others"),
             pick("llama:gemma4-12b", "Gemma4 12B", "7.5 GB"),
         ])));
         {
             let list = |v: Vec<PickItem>| ModelRc::new(VecModel::from(v));
-            b.set_model_pinned(list(vec![pick("qwen4-35b", "Qwen4 35B", "loaded · 11 GB")]));
+            b.set_model_pinned(list(vec![pick("qwen4-35b", "Qwen4 35B", "loaded · 256K context · 11 GB")]));
             b.set_model_folders(ModelRc::new(VecModel::from(vec![
                 ModelFolder { name: "Small and quick".into(), current: false, items: list(vec![pick("llama:gemma4-12b", "Gemma4 12B", "7.5 GB"), pick("x1", "Ministral 8B", "5.2 GB")]) },
-                ModelFolder { name: "Writing".into(), current: false, items: list(vec![pick("x2", "Muse Glimmer 1.5 30B", "11 GB")]) },
+                ModelFolder { name: "Writing".into(), current: false, items: list(vec![pick("x2", "Muse Glimmer 1.5 30B", "64K context · 11 GB")]) },
             ])));
-            b.set_model_rest(list(vec![pick("", "QwkTray's current model", "now Qwen4 35B"), pick("llama:muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B Instruct abliterated", "11 GB · unloads other models")]));
+            b.set_model_rest(list(vec![pick("", "QwkTray's current model", "now Qwen4 35B"), pick("llama:muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B Instruct abliterated", "64K context · 11 GB · unloads others")]));
             let place = |id: &str, name: &str, pinned, folder: &str| ModelPlace { id: id.into(), name: name.into(), pinned, folder: folder.into() };
             b.set_model_places(ModelRc::new(VecModel::from(vec![place("qwen4-35b", "Qwen4 35B", true, ""), place("llama:muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B", false, ""), place("llama:gemma4-12b", "Gemma4 12B", false, "Small and quick")])));
             b.set_model_folder_items(list(vec![pick("", "No folder", ""), pick("Small and quick", "Small and quick", ""), pick("Writing", "Writing", "")]));
         }
         b.set_workflow_add(name.starts_with("workflow-add"));
+        if name == "streaming-queue" {
+            b.set_streaming(true);
+            b.set_queue(ModelRc::new(VecModel::from(vec![QueueItem { id: "1".into(), text: "And how do I do it without loading the whole file?".into(), more: 0 }, QueueItem { id: "2".into(), text: "Compare it with this picture".into(), more: 1 }])));
+        }
+        b.set_settings_sub("".into());
+        b.set_find_text("".into());
+        b.set_advanced(false);
         b.set_unfolded(name == "settings-folds" || std::env::var_os("QWKCHAT_UNFOLD").is_some());
         if name.starts_with("workflow-add") {
-            b.set_has_image_apps(true);
-            b.set_image_app_pages(ModelRc::new(VecModel::from(vec![PickItem { id: "c".into(), name: "ComfyUI".into(), note: "".into() }])));
+            b.set_workflow_links(ModelRc::new(VecModel::from(vec![PickItem { id: "c".into(), name: "ComfyUI".into(), note: "".into() }])));
+            b.set_workflow_starters(ModelRc::new(VecModel::from(vec![AddonStarter { plugin: "p".into(), n: 0, title: "Have a model make one".into(), text: "Say what you want. You approve it before it's saved".into() }])));
         }
         b.set_can_switch_models(true);
         b.set_models_note("Each chat picks its model.\nQwkTray loads it, and unloads others when there isn't room.".into());
@@ -3806,9 +4291,9 @@ mod snapshot {
         b.set_ext_auto_read(false);
         b.set_plugins_dir(r"C:\Users\you\AppData\Local\QwkChat\plugins".into());
         b.set_plugin_items(ModelRc::new(VecModel::from(vec![
-            PluginItem { id: "wc".into(), name: "Word count 1.0".into(), note: "Counts words and characters · /wc".into(), runs: "Runs python -I main.py · gets only the text after its command".into(), on: true, private: false, error: "".into() },
-            PluginItem { id: "notes".into(), name: "Notes".into(), note: "Keeps notes from the chat in a file · /note".into(), runs: "Runs notes.exe · gets the text after its command, and the whole chat so far".into(), on: false, private: false, error: "".into() },
-            PluginItem { id: "bad".into(), name: "bad".into(), note: "".into(), runs: "".into(), on: false, private: false, error: "/compact is one of QwkChat's own commands.".into() },
+            PluginItem { id: "wc".into(), name: "Word count 1.0".into(), note: "Counts words and characters · /wc".into(), runs: "Runs python -I main.py · gets only the text after its command".into(), on: true, private: false, error: "".into(), ..Default::default() },
+            PluginItem { id: "notes".into(), name: "Notes".into(), note: "Keeps notes from the chat in a file · /note".into(), runs: "Runs notes.exe · gets the text after its command, and the whole chat so far".into(), on: false, private: false, error: "".into(), ..Default::default() },
+            PluginItem { id: "bad".into(), name: "bad".into(), note: "".into(), runs: "".into(), on: false, private: false, error: "/compact is one of QwkChat's own commands.".into(), ..Default::default() },
         ])));
         b.set_thinking_summary("Default".into());
         b.set_thinking_cap("".into());
@@ -3957,7 +4442,8 @@ mod snapshot {
                 b.set_voices_open(name.starts_with("voices"));
                 let place = |id: &str, name: &str| PickItem { id: id.into(), name: name.into(), note: "".into() };
                 b.set_vo_places(ModelRc::new(VecModel::from(vec![place("", "All chats"), place("vault", "All chats, encrypted"), place("00000000000000f1", "Only in “Stories”")])));
-                b.set_ext_image_workflows(ModelRc::new(VecModel::from(vec![place("", "Default"), place("quick", "quick")])));
+                b.set_ext_image_workflows(ModelRc::new(VecModel::from(vec![place("", "QwkTray's default (quick)"), place("quick", "quick")])));
+                b.set_ext_edit_workflows(ModelRc::new(VecModel::from(vec![place("", "Automatic (edit)"), place("edit", "edit")])));
                 let mut l: Vec<VoiceItem> = b.get_voices().iter().collect();
                 if let Some(v) = l.first_mut() {
                     (v.place, v.sealed) = ("vault".into(), true);
@@ -3979,8 +4465,6 @@ mod snapshot {
                         pcm.extend(&((v * 14_000.0 * (t * 900.0).sin()) as i16).to_le_bytes());
                     }
                     let c = crop::Crop::new(pcm, 24_000, 30.0, 12.0);
-                    b.set_vo_links(cfg!(feature = "link-clips"));
-                    b.set_vo_links_ready(true);
                     b.set_vo_file("3:00.0 · 12.0 s picked".into());
                     b.set_crop_label("3:00.0 · 12.0 s picked".into());
                     b.set_vo_name("Harbour talk".into());
@@ -4077,6 +4561,33 @@ mod snapshot {
                 b.set_context_text("23%".into()); b.set_context_used("7.6k".into()); b.set_context_max("33k".into());
                 b.set_context_level(0.23);
                 b.set_context_tip("About 7,400 of 32,768 tokens".into());
+            }
+            // (a page of the settings: page-<tab>, page-<tab>-<page inside it>, and +adv for Advanced)
+            n if n.starts_with("page-") => {
+                let (n, adv) = n[5..].strip_suffix("+adv").map_or((&n[5..], false), |n| (n, true));
+                let (n, look) = n.strip_suffix("+find").map_or((n, false), |n| (n, true));
+                let (tab, sub) = n.split_once('-').unwrap_or((n, ""));
+                if look {
+                    b.set_unfolded(true);
+                    b.set_find_text("voice".into());
+                    let l = find::matches("voice").into_iter().map(|i| PickItem { id: "".into(), name: find::SETTINGS[i].0.into(), note: "Pictures & voice".into() }).collect::<Vec<_>>();
+                    b.set_found(ModelRc::new(VecModel::from(l)));
+                }
+                b.set_settings_tab(tab.into());
+                b.set_settings_sub(sub.into());
+                b.set_advanced(adv);
+                b.set_ed_id("".into());
+                b.set_voices_open(false);
+                b.set_ext_voice(true);
+                b.set_ext_images(true);
+                b.set_before_on(true);
+                b.set_run_on(n == "extensions-code");
+                let p = |id: &str, n: &str, note: &str| PickItem { id: id.into(), name: n.into(), note: note.into() };
+                b.set_note_parts(ModelRc::new(VecModel::from(vec![p("model:breeze", "breeze", ""), p("model:drama-3", "drama-3", "changed"), p("talk", "Every spoken chat", "")])));
+                b.set_note_part("model:drama-3".into());
+                b.set_note_changed(true);
+                b.set_note_text(voices::NOTES[3].2.into());
+                b.set_settings_open(true);
             }
             "settings-basic" | "settings-basic-light" => {
                 b.set_settings_open(true);
@@ -4196,22 +4707,22 @@ mod snapshot {
                 b.set_run_ask_note("Nothing is changed until you allow it.".into());
                 let q = Message::new(Role::User, "Make the quick workflow use 12 steps.");
                 let mut l = Message::new(Role::Tool, "Workflow “quick”:\n{}");
-                l.tool_name = "image_app_look".into();
+                l.tool_name = "workflow_look".into();
                 let mut c = Message::new(Role::Tool, "");
-                c.tool_name = "image_app_change".into();
+                c.tool_name = "workflow_change".into();
                 c.made = Some(SecureText::from_str("diff\n      \"seed\": \"{{seed}}\",\n-     \"steps\": \"{{steps:25}}\",\n+     \"steps\": \"{{steps:12}}\",\n      \"cfg\": \"{{cfg:1}}\""));
                 let mut d = Message::new(Role::Tool, "Saved the workflow “quick”. The one before is kept beside it as a .bak file.");
-                d.tool_name = "image_app_change".into();
+                d.tool_name = "workflow_change".into();
                 d.made = c.made.clone();
                 let v: Vec<MessageView> = [(&q, false), (&l, false), (&c, true), (&d, false)].iter().map(|(m, st)| ui::view(m, false, *st)).collect();
                 b.set_messages(ModelRc::new(VecModel::from(v)));
             }
             "audio" => {
                 b.set_voice_on(true);
-                b.set_has_theater(cfg!(feature = "theater"));
-                b.set_theater_on(cfg!(feature = "theater"));
+                b.set_has_theater(true);
+                b.set_theater_on(true);
                 b.set_can_create(true);
-                b.set_talk(true);
+                b.set_talk(false);
                 b.set_chat_voice_name("Harbour".into());
                 let p = |id: &str, n: &str, note: &str| PickItem { id: id.into(), name: n.into(), note: note.into() };
                 b.set_chat_voice_items(ModelRc::new(VecModel::from(vec![p("", "Default", "Settings' voice"), p("h", "Harbour", "deep, calm older man")])));
@@ -4225,6 +4736,9 @@ mod snapshot {
                 b.set_lan_on(true);
                 b.set_lan_url("http://192.168.1.20:8765/".into());
                 b.set_guests(name == "settings-guests");
+                b.set_friends_on(true);
+                b.set_friends_note("Closes by itself in 7 h 52 min".into());
+                b.set_friends_link("https://my-pc.example.ts.net:8443/#…".into());
                 b.set_guest_count(2);
                 b.set_code_mode("Off".into());
                 b.set_has_password(true);
@@ -4238,18 +4752,10 @@ mod snapshot {
                 b.set_run_on(false);
                 b.set_html_on(false);
                 let p = |id: &str, n: &str| PickItem { id: id.into(), name: n.into(), note: "".into() };
-                b.set_has_image_apps(cfg!(feature = "image-apps"));
-                b.set_image_apps_names("ComfyUI and SwarmUI".into());
-                b.set_image_apps_can_make(true);
-                b.set_image_apps_who(ModelRc::new(VecModel::from(vec![p("", "Nobody (off)")])));
-                b.set_image_app_pages(ModelRc::new(VecModel::from(vec![p("c", "ComfyUI"), p("s", "SwarmUI")])));
+                b.set_addon_who(ModelRc::new(VecModel::from(vec![p("", "Nobody")])));
+                b.set_plugin_items(ModelRc::new(VecModel::from(vec![PluginItem { id: "files".into(), name: "Files 1.0".into(), note: "Finds and sorts files".into(), runs: "Runs python server.py · gets only what a model writes to its tools".into(), on: true, tools: true, can_make: true, status: "Tools: Find files, Read a file, Move a file".into(), links: ModelRc::new(VecModel::from(vec![p("c", "its page")])), ..Default::default() }])));
             }
             "settings-code" => {
-                b.set_has_image_apps(cfg!(feature = "image-apps"));
-                b.set_image_apps_names("ComfyUI and SwarmUI".into());
-                b.set_image_apps_can_make(true);
-                b.set_image_app_pages(ModelRc::new(VecModel::from(vec![PickItem { id: "c".into(), name: "ComfyUI".into(), note: "".into() }, PickItem { id: "s".into(), name: "SwarmUI".into(), note: "".into() }])));
-                b.set_image_apps_who(ModelRc::new(VecModel::from(vec![PickItem { id: "".into(), name: "Nobody (off)".into(), note: "".into() }])));
                 b.set_settings_open(true);
                 b.set_settings_tab("extensions".into());
                 b.set_sub_on(true);
@@ -4258,7 +4764,7 @@ mod snapshot {
                 b.set_run_asks(true);
                 b.set_html_on(true);
                 b.set_run_no_image(true);
-                b.set_run_state("The container image docker.io/library/python:3-slim isn't on this PC yet. Settings › Extensions has a button that gets it.".into());
+                b.set_run_state("The container image docker.io/library/python:3-slim isn't on this PC yet. Settings › Extensions › Run code has a button that gets it.".into());
             }
             "settings-either" => {
                 b.set_settings_open(true);
@@ -4316,8 +4822,6 @@ mod snapshot {
                 if name != "page-pictures-empty" {
                     b.set_pg_prompt("a red bicycle by a stone wall, morning light".into());
                     b.set_pg_more(name == "page-pictures");
-                    #[cfg(feature = "image-apps")]
-                    b.set_image_app_pages(ModelRc::new(VecModel::from(vec![PickItem { id: "c".into(), name: "ComfyUI".into(), note: "".into() }, PickItem { id: "s".into(), name: "SwarmUI".into(), note: "".into() }])));
                     let item = |i: u32, state: &str, info: &str| GalleryItem { row: i as i32, k: 0, made: true, picture: if state.is_empty() { picture(i, 1024, if i % 2 == 0 { 1024 } else { 768 }).slint_big() } else { Default::default() }, state: state.into(), prompt: "a red bicycle by a stone wall, morning light, long shadows, film grain".into(), info: info.into() };
                     let making = name == "page-pictures";
                     let mut l = if making { vec![item(9, "making", "")] } else { vec![] };
@@ -4384,10 +4888,22 @@ mod snapshot {
                 let rows = vec![ui::view(&msgs[0], false, false), ui::view(&short, false, false), ui::view(&q, false, false), ui::view(&r, false, false)];
                 b.set_messages(ModelRc::new(VecModel::from(rows)));
             }
-            "settings-search" => {
+            "settings-search" | "settings-search-key" | "settings-search-own" => {
+                let e = match name {
+                    "settings-search" => Engine::Docker,
+                    "settings-search-own" => Engine::Own,
+                    _ => Engine::Key,
+                };
                 b.set_settings_open(true);
                 b.set_settings_tab("tools".into());
-                b.set_route_note(route_note(Route::Tor).into());
+                b.set_settings_sub("".into());
+                b.set_engine(e.label().into());
+                b.set_engine_note(engine_note(e).into());
+                b.set_route_note(route_note(Route::Direct).into());
+                if e != Engine::Docker {
+                    b.set_route_options(ModelRc::new(VecModel::from(vec!["Direct".into(), "Proxy".into()])));
+                }
+                b.set_search_status("Using built-in search for now. Docker Desktop isn't running.".into());
             }
             "settings-remote" => {
                 b.set_settings_open(true);
@@ -4449,7 +4965,7 @@ mod snapshot {
             b.set_remote_on(on);
             settle(100);
             let mut at = None;
-            'scan: for x in (560..880).step_by(10) {
+            'scan: for x in (320..400).step_by(10) {
                 for y in (100..500).step_by(10) {
                     to(away);
                     settle(60);
@@ -4532,21 +5048,39 @@ mod snapshot {
         check("a tip hides itself after 6 s", shown && !tip.get_shown());
         // the (?) beside each sampling number says what it does
         to(away);
+        b.set_settings_open(false);
+        settle(100);
+        b.set_unfolded(true);
+        b.set_settings_tab("models".into());
         extra(ui, "settings-folds");
+        b.set_settings_sub("sampling".into());
+        // (without the list of models above them the numbers are in view)
+        b.set_model_places(Default::default());
         settle(200);
-        let starts = ["How adventurous", "Picks only among the", "Picks only among this", "Drops words", "Makes words", "Takes the same", "The longest"];
+        let starts = ["How adventurous the wo", "Drops the least likely", "Picks from this many o", "Drops words far less l", "Makes recently used wo", "Nudges it toward words", "The longest a reply ca"];
         let mut seen = [false; 7];
-        for y in (100..900).step_by(8) {
-            for x in (200..700).step_by(40) {
+        for y in (100..1200).step_by(12) {
+            // (a (?) is 18 wide)
+            for x in (160..700).step_by(14) {
+                if seen.iter().all(|s| *s) {
+                    break;
+                }
                 to(slint::LogicalPosition::new(x as f32, y as f32));
                 settle(500);
                 if tip.get_shown() {
                     let t = tip.get_text();
+                    if std::env::var_os("QWKCHAT_TIPS").is_some() {
+                        println!("tip at {x},{y}: {}", t.lines().next().unwrap_or(""));
+                    }
                     starts.iter().enumerate().filter(|(_, s)| t.starts_with(**s)).for_each(|(i, _)| seen[i] = true);
                 }
             }
         }
+        if let Some(i) = seen.iter().position(|s| !*s) {
+            println!("not explained: {:?}, first {}", starts.iter().zip(seen).filter(|s| !s.1).map(|s| *s.0).collect::<Vec<_>>(), starts[i]);
+        }
         check("every sampling number explains itself", seen.iter().all(|s| *s));
+        b.set_unfolded(false);
         b.set_settings_open(false);
         for r in results {
             println!("tip check: {r}");
@@ -4621,8 +5155,26 @@ mod snapshot {
             ("think-menu-custom-light", true, "ready", "", false, 2, false, (440, 700)),
             ("settings-remote", false, "ready", "", false, 2, false, (780, 1000)),
             ("settings-basic", false, "ready", "", false, 2, false, (780, 900)),
+            ("page-models", false, "ready", "", false, 2, false, (860, 620)),
+            ("page-models+adv", true, "ready", "", false, 2, false, (860, 620)),
+            ("page-models-sampling", false, "ready", "", false, 2, false, (860, 700)),
+            ("page-agents", true, "ready", "", false, 2, false, (860, 620)),
+            ("page-agents+find", false, "ready", "", false, 2, false, (860, 620)),
+            ("page-media", true, "ready", "", false, 2, false, (860, 700)),
+            ("page-media+adv", false, "ready", "", false, 2, false, (860, 620)),
+            ("page-media-low", true, "ready", "", false, 2, false, (860, 1250)),
+            ("page-extensions-code+adv", true, "ready", "", false, 2, false, (460, 1000)),
+            ("page-tools", false, "ready", "", false, 2, false, (560, 620)),
+            ("page-extensions", true, "ready", "", false, 2, false, (860, 700)),
+            ("page-extensions-code+adv", false, "ready", "", false, 2, false, (860, 900)),
+            ("page-remote", true, "ready", "", false, 2, false, (860, 700)),
+            ("page-remote-connection+adv", false, "ready", "", false, 2, false, (860, 700)),
+            ("page-vault", false, "ready", "", false, 2, false, (860, 620)),
+            ("page-display", true, "ready", "", false, 2, false, (860, 700)),
             ("settings-agents", false, "ready", "", false, 2, false, (780, 900)),
             ("settings-search", true, "ready", "", false, 2, false, (780, 900)),
+            ("settings-search-key", false, "ready", "", false, 2, false, (780, 900)),
+            ("settings-search-own", true, "ready", "", false, 2, false, (520, 900)),
             ("settings-basic-light", true, "ready", "", false, 2, false, (520, 900)),
             ("settings-folds", false, "ready", "", false, 2, false, (780, 1250)),
             ("settings-direct", false, "ready", "", false, 2, false, (780, 900)),
@@ -4666,7 +5218,8 @@ mod snapshot {
             ("work", false, "ready", "", false, 2, false, (900, 1500)),
             ("work-light", true, "ready", "", false, 2, false, (620, 1650)),
             ("audio", false, "ready", "", false, 2, false, (900, 800)),
-            ("settings-guests", false, "ready", "", false, 2, false, (900, 1700)),
+("streaming-queue", false, "ready", "", true, 2, false, (780, 820)),
+                        ("settings-guests", false, "ready", "", false, 2, false, (900, 1700)),
             ("settings-guests-light", true, "ready", "", false, 2, false, (900, 1200)),
             ("app-ask", false, "ready", "", false, 2, false, (900, 760)),
             ("app-ask-light", true, "ready", "", false, 2, false, (560, 760)),

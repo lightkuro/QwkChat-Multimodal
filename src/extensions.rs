@@ -33,6 +33,8 @@ use crate::{App, Bridge, calc, PickItem, PluginItem, Purpose, banner, flash, pus
 
 /// Pictures and clips one reply of the model may make.
 const MAX_MADE: u32 = 4;
+/// Words that ask for more than one of something.
+const SEVERAL: [&str; 23] = ["two", "three", "four", "several", "some", "few", "many", "multiple", "each", "every", "both", "pictures", "images", "photos", "drawings", "variations", "versions", "variants", "options", "series", "another", "more", "clips"];
 
 /// Something being made or looked up: a picture, speech, a plugin's answer, or the model's tool calls (one after
 /// another).
@@ -97,8 +99,8 @@ pub fn commands(a: &App) -> Vec<ExtCmd> {
     if can_speak(a) {
         out.push(ExtCmd { name: "speak".into(), args: "[--style … ] [text]".into(), help: "Say something, or read the last reply aloud".into() });
     }
-    if can_image(a) || can_speak(a) {
-        out.push(ExtCmd { name: "create".into(), args: "[on | off]".into(), help: "Let the model make pictures and speech itself in this chat".into() });
+    if can_image(a) {
+        out.push(ExtCmd { name: "create".into(), args: "[on | off]".into(), help: "Let the model make pictures itself in this chat".into() });
     }
     for p in a.plugins.iter().filter(|p| p.error.is_none() && grant(a, p).on) {
         for c in &p.commands {
@@ -197,29 +199,49 @@ pub fn can_speak(a: &App) -> bool {
     a.settings.ext.voice && a.gateway.is_some() && voice_model(a, None).is_some()
 }
 
+/// Does the message being answered ask for more than one picture or clip? (If not, one is what the model may make: some
+/// go on making them for as long as they can.)
+fn wants_several(a: &App) -> bool {
+    let t = a.session.messages.iter().rev().find(|m| m.role == Role::User && m.aside.is_none()).map(|m| m.content.as_str().to_lowercase()).unwrap_or_default();
+    several(&t)
+}
+
+fn several(t: &str) -> bool {
+    t.split(|c: char| !c.is_alphanumeric()).any(|w| SEVERAL.contains(&w) || w.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n)))
+}
+
 /// The tools the model gets with the next request.
 pub fn offer(a: &App) -> Offer {
     if a.rounds >= crate::MAX_TOOL_ROUNDS || a.stage.is_on() {
         return Offer::default();
     }
-    let make = a.session.create && a.made < MAX_MADE;
-    Offer { web: a.session.search && a.search == crate::SearchState::On, image: make && can_image(a), change: can_change(a), speech: make && can_speak(a), small: a.settings.ext.small_tools, info: a.settings.ext.info_tool, sub: !crate::subagents::usable(a).is_empty(), run: a.settings.ext.run_code && a.settings.ext.run_tool && !a.run_denied, run_pc: a.settings.ext.run_on_pc, apps: crate::image_apps::offered(a) }
+    let make = a.made < if wants_several(a) { MAX_MADE } else { 1 };
+    Offer { web: a.session.search && a.search == crate::SearchState::On, image: make && a.session.create && can_image(a), change: can_change(a), speech: make && knows_voice(a) && !crate::talk::spoken(a), small: a.settings.ext.small_tools, info: a.settings.ext.info_tool, sub: !crate::subagents::usable(a).is_empty(), run: a.settings.ext.run_code && a.settings.ext.run_tool && !a.run_denied, run_pc: a.settings.ext.run_on_pc, apps: crate::addons::offered(a) }
 }
 
-/// Let the model make pictures and speech in this chat, or not.
+/// Does this chat's model know of the voice? Its own switch, or else its agent's.
+pub fn knows_voice(a: &App) -> bool {
+    can_speak(a) && a.session.knows_voice.unwrap_or_else(|| a.agents.for_chat(&a.session.agent).knows_voice)
+}
+
+pub fn set_knows_voice(a: &mut App, on: bool) {
+    // (what the agent says already isn't written down again: then the chat follows it when it's edited)
+    a.session.knows_voice = (on != a.agents.for_chat(&a.session.agent).knows_voice).then_some(on);
+    sync_compose(a);
+    if a.mode == crate::Mode::Saved {
+        crate::save_current(a);
+    }
+}
+
+/// Let the model make pictures in this chat, or not.
 pub fn set_create(a: &mut App, on: bool) {
-    if on && !can_image(a) && !can_speak(a) {
-        flash(a, "QwkTray has no image or voice model to make things with");
+    if on && !can_image(a) {
+        flash(a, "QwkTray has no image model to make pictures with");
         return;
     }
     a.session.create = on;
     sync_compose(a);
-    let what = match (can_image(a), can_speak(a)) {
-        (true, true) => "pictures and speech",
-        (true, false) => "pictures",
-        _ => "speech",
-    };
-    flash(a, &if on { format!("The model can now make {what} in this chat when you ask it to") } else { format!("The model no longer makes {what} in this chat; /image and /speak still work") });
+    flash(a, if on { "The model can now make pictures in this chat when you ask it to" } else { "The model no longer makes pictures in this chat; /image still works" });
 }
 
 /// The pages, and the chat's own switches for pictures and speech.
@@ -230,7 +252,8 @@ pub fn sync_compose(a: &mut App) {
     b.set_compose(s(a.session.compose.key()));
     b.set_create(a.session.create);
     b.set_can_change_pictures(can_change(a));
-    b.set_can_create(can_image(a) || can_speak(a));
+    b.set_can_create(can_image(a));
+    b.set_knows_voice(knows_voice(a));
     b.set_image_count(a.image_count.to_string().into());
     b.set_voice_on(can_speak(a));
     a.remote_dirty = true;
@@ -254,7 +277,7 @@ pub fn compose_status(a: &App) -> Option<(bool, String)> {
 fn begin(a: &mut App, row: usize, call_row: Option<usize>, status: String) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let clock = slint::Timer::default();
-    clock.start(slint::TimerMode::Repeated, Duration::from_secs(1), || crate::app(tick));
+    clock.start(slint::TimerMode::Repeated, Duration::from_secs(1), crate::seats::seated(|| crate::app(tick)));
     a.job = Some(Job { row, call_row, queue: VecDeque::new(), chat: a.session.id, cancel: cancel.clone(), status, since: Instant::now(), picture: None, clock });
     a.back.stop();
     tick(a);
@@ -361,7 +384,7 @@ fn finish(a: &mut App, cancel: &Arc<AtomicBool>, result: Result<Done, String>) {
                 tools::CLOCK | tools::INFO => "That couldn't be looked up",
                 tools::SUB => "The subagent couldn't do it",
                 tools::RUN => "The code wasn't run",
-                n if crate::image_apps::is_tool(n) => "That didn't work",
+                n if crate::addons::is_tool(n) => "That didn't work",
                 _ => "The search failed",
             };
             msg.content = SecureText::from_str(&format!("{what}: {e}"));
@@ -395,7 +418,7 @@ fn drop_job(a: &mut App) -> Option<Job> {
     j.cancel.store(true, Ordering::SeqCst);
     j.clock.stop();
     if let Some((port, model, prompt)) = j.picture.take() {
-        std::thread::spawn(move || server::stop_picture(port, &model, &prompt, Duration::from_secs(150)));
+        crate::seats::spawn(move || server::stop_picture(port, &model, &prompt, Duration::from_secs(150)));
     }
     Some(j)
 }
@@ -496,7 +519,8 @@ fn about_chat(a: &App) -> String {
         format!("Thinking: {}", a.session.thinking.effort.label()),
         format!("Chat: {}", if a.mode == Mode::Temporary { "temporary, nothing is saved" } else { "saved" }),
         format!("Web search: {}", on(a.session.search)),
-        format!("Making pictures and speech by yourself: {}", on(a.session.create)),
+        format!("Making pictures by yourself: {}", on(a.session.create && can_image(a))),
+        format!("Making speech by yourself: {}", on(knows_voice(a))),
         format!("Spoken conversation: {}", on(a.session.talk)),
     ];
     let switches: Vec<String> = a.ui.global::<Bridge>().get_chat_switches().iter().map(|s| format!("{} {}", s.label, on(s.on))).collect();
@@ -570,11 +594,14 @@ fn next_call(a: &mut App) {
             say(&cancel, &if read { format!("Reading {q}…") } else { format!("Searching the web for “{q}”…") });
             let part = args["part"].as_u64().unwrap_or(1) as usize;
             let set = a.settings.clone();
-            std::thread::spawn(move || {
-                let r = if read { search::read_page(&set, &q, part) } else { search::search(set.search_port, &q) };
+            crate::seats::spawn(move || {
+                let r = if read { search::read_page(&set, &q, part) } else { search::search(&set, &q) };
                 crate::later(move |a| {
                     if !mine(a, &cancel) {
                         return;
+                    }
+                    if r.as_ref().is_ok_and(|f| f.stand_in) && !search::standing_in() {
+                        crate::stood_in(a);
                     }
                     let r = r.map(|found| {
                         a.session.messages[row].links = found.links;
@@ -609,10 +636,15 @@ fn next_call(a: &mut App) {
                 run_it(a, row, cancel);
             }
         }
-        n if crate::image_apps::is_tool(n) => crate::image_apps::call(a, row, n, &args, &cancel),
-        _ if a.made >= MAX_MADE => err(a, format!("at most {MAX_MADE} pictures and clips fit in one reply")),
+        tools::IMAGE | tools::SPEECH if a.made >= MAX_MADE => err(a, format!("at most {MAX_MADE} pictures and clips fit in one reply. Answer the user now")),
+        // (several asked for at once, though the user wanted one)
+        tools::IMAGE | tools::SPEECH if a.made > 0 && !wants_several(a) => err(a, "the user asked for one, and has it. Don't make another; answer them now".into()),
         tools::IMAGE => match ImageAsk::from_call(&args) {
-            Ok(ask) => {
+            Ok(mut ask) => {
+                // (a picture came with the message, and the model didn't say what it's for: it's to be changed)
+                if args["change"].is_null() && can_change(a) && a.session.messages[..row].iter().rev().find(|m| m.role == Role::User && m.aside.is_none()).is_some_and(|m| !m.images.is_empty()) {
+                    ask.edit = true;
+                }
                 let inputs = if ask.edit { inputs_before(a, row) } else { Vec::new() };
                 if ask.edit && (inputs.is_empty() || !can_change(a)) {
                     err(a, if inputs.is_empty() { "there's no picture in this chat to change".into() } else { NO_CHANGE.into() });
@@ -630,7 +662,7 @@ fn next_call(a: &mut App) {
             }
             Err(e) => err(a, e),
         },
-        other => err(a, format!("there's no tool called {other}")),
+        other => crate::addons::call(a, row, other, &args, &cancel),
     }
 }
 
@@ -659,22 +691,20 @@ fn ask_run(a: &mut App, wait: Option<(usize, Arc<AtomicBool>)>) {
     a.run_wait = wait;
 }
 
-/// The end of a call to an image app.
-#[cfg(feature = "image-apps")]
-pub fn app_done(a: &mut App, cancel: &Arc<AtomicBool>, r: Result<String, String>) {
-    finish(a, cancel, r.map(|t| Done { text: SecureText::from_str(&t), images: Vec::new(), prompt: None }));
+/// The end of a call to an add-on's tool.
+pub fn tool_done(a: &mut App, cancel: &Arc<AtomicBool>, r: Result<Done, String>) {
+    finish(a, cancel, r);
 }
 
-/// A change to an image app waits for the user's yes: `made` (a language, then what will change) is shown with the
+/// What an add-on wants to do waits for the user's yes: `made` (a language, then what will change) is shown with the
 /// question. False when the reply was stopped meanwhile.
-#[cfg(feature = "image-apps")]
-pub fn ask_app(a: &mut App, row: usize, cancel: &Arc<AtomicBool>, made: &str, title: &str, note: &str) -> bool {
+pub fn ask_tool(a: &mut App, row: usize, cancel: &Arc<AtomicBool>, made: &str, title: &str, note: &str) -> bool {
     if !mine(a, cancel) {
         return false;
     }
     a.session.messages[row].made = Some(SecureText::from_str(made));
     update_row(a, row);
-    say(cancel, "Waiting for you to allow the change…");
+    say(cancel, "Waiting for you to allow it…");
     ask_run(a, Some((row, cancel.clone())));
     let b = a.ui.global::<Bridge>();
     b.set_run_ask_title(title.into());
@@ -690,8 +720,8 @@ pub fn allow_run(a: &mut App, yes: bool) {
     if !mine(a, &cancel) {
         return;
     }
-    if crate::image_apps::is_tool(&a.session.messages[row].tool_name) {
-        crate::image_apps::answered(a, row, cancel, yes);
+    if crate::addons::is_tool(&a.session.messages[row].tool_name) {
+        crate::addons::answered(a, row, cancel, yes);
     } else if yes {
         run_it(a, row, cancel);
     } else {
@@ -705,7 +735,7 @@ fn run_it(a: &mut App, row: usize, cancel: Arc<AtomicBool>) {
     let Some(made) = a.session.messages[row].made.clone() else { return };
     let how = crate::runner::How::of(&a.settings.ext);
     say(&cancel, "Running the code…");
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let (lang, code) = made.as_str().split_once('\n').unwrap_or(("", ""));
         let r = crate::runner::run(&how, lang, code, &cancel).map(|r| Done { text: SecureText::from_str(&r.text()), images: Vec::new(), prompt: None });
         crate::later(move |a| finish(a, &cancel, r));
@@ -775,7 +805,7 @@ pub fn check_runner(a: &mut App) {
     }
     b.set_run_state(s("Looking for Docker…"));
     let how = crate::runner::How::of(&a.settings.ext);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = crate::runner::ready(&how);
         crate::later(move |a| {
             let b = a.ui.global::<Bridge>();
@@ -798,7 +828,7 @@ pub fn get_run_image(a: &mut App) {
     b.set_run_busy(true);
     let how = crate::runner::How::of(&a.settings.ext);
     b.set_run_state(format!("Downloading {}…", how.image).into());
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let r = crate::runner::get_image(&how);
         crate::later(move |a| {
             a.ui.global::<Bridge>().set_run_busy(false);
@@ -851,22 +881,84 @@ fn workflow_file(a: &App) -> Option<std::path::PathBuf> {
     Some(std::path::Path::new(dir).join(format!("{name}.json")))
 }
 
-/// The workflows there are to pick from.
-fn workflows(a: &App) -> Vec<PickItem> {
+/// The tray's own workflow, and all there are: the ones that draw something new, and the ones that change a picture
+/// (they take one: {{image}}).
+pub fn kinds(a: &App) -> (String, Vec<String>, Vec<String>) {
+    let _ = a;
     let v: serde_json::Value = std::fs::read_to_string(server::launcher_dir().join("tray-settings.json")).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
     let usual = v["comfy_workflow"].as_str().unwrap_or("default").to_string();
-    let mut names: Vec<String> = std::fs::read_dir(v["comfy_workflows"].as_str().unwrap_or(""))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| f.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
-        .collect();
-    names.sort_by_key(|n| n.to_lowercase());
-    let own = &a.settings.ext.image_workflow;
-    let mut out = vec![PickItem { id: s(""), name: format!("QwkTray's default ({usual})").into(), note: s("") }];
+    let (mut draw, mut edit) = (Vec::new(), Vec::new());
+    for f in std::fs::read_dir(v["comfy_workflows"].as_str().unwrap_or("")).into_iter().flatten().flatten() {
+        let Some(n) = f.file_name().to_str().and_then(|n| n.strip_suffix(".json").map(str::to_string)) else { continue };
+        let takes = std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains("{{image}}"));
+        if takes { edit.push(n) } else { draw.push(n) }
+    }
+    draw.sort_by_key(|n| n.to_lowercase());
+    edit.sort_by_key(|n| n.to_lowercase());
+    (usual, draw, edit)
+}
+
+/// The image model and workflow for this picture: one that draws for a new one, one that takes pictures for a change,
+/// whatever is picked in Settings. (`by_model`: the model named the workflow, and may have named the wrong one.)
+fn fitting(a: &App, model: &str, asked: Option<&str>, edit: bool, by_model: bool) -> Result<(String, Option<String>), String> {
+    let (usual, draw, change) = kinds(a);
+    if draw.is_empty() && change.is_empty() {
+        // (an image app without workflow files, or an older tray)
+        return Ok((model.to_string(), asked.map(str::to_string).or((!a.settings.ext.image_workflow.is_empty()).then(|| a.settings.ext.image_workflow.clone()))));
+    }
+    pick_flow(a.settings.ext.image_workflow.as_str(), a.settings.ext.edit_workflow.as_str(), &usual, &draw, &change, model, asked, edit, by_model)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_flow(own_draw: &str, own_edit: &str, usual: &str, draw: &[String], change: &[String], model: &str, asked: Option<&str>, edit: bool, by_model: bool) -> Result<(String, Option<String>), String> {
+    let (right, wrong) = if edit { (change, draw) } else { (draw, change) };
+    let has = |l: &[String], n: &str| l.iter().any(|x| x.eq_ignore_ascii_case(n));
+    // "comfyui:quick": a model that is one workflow
+    let (app, bound) = model.split_once(':').map_or((model, None), |(a, b)| (a, Some(b)));
+    let known = bound.is_none_or(|b| has(right, b) || has(wrong, b));
+    if !known {
+        return Ok((model.to_string(), asked.map(str::to_string)));
+    }
+    if let Some(n) = asked.filter(|n| !by_model || has(right, n)) {
+        if has(wrong, n) {
+            return Err(if edit { format!("the workflow “{n}” only draws new pictures, it can't change one") } else { format!("the workflow “{n}” changes pictures: add one to change, or pick another workflow") });
+        }
+        return Ok((app.to_string(), Some(n.to_string())));
+    }
+    if let Some(b) = bound.filter(|b| has(right, b)) {
+        return Ok((format!("{app}:{b}"), None));
+    }
+    let own = if edit { own_edit } else { own_draw };
+    if !own.is_empty() && has(right, own) {
+        return Ok((app.to_string(), Some(own.to_string())));
+    }
+    if has(right, usual) {
+        // (the tray's own choice: nothing needs saying)
+        return Ok((app.to_string(), None));
+    }
+    match right.first() {
+        Some(n) => Ok((app.to_string(), Some(n.clone()))),
+        None if edit => Err("there's no workflow that changes pictures: it needs {{image}} in it (Settings › Pictures & voice › Workflow › Add a workflow)".into()),
+        None => Err("every workflow there is changes a picture, none draws a new one (Settings › Pictures & voice › Workflow › Add a workflow)".into()),
+    }
+}
+
+/// For the model: the workflows it can choose from, when there's a choice.
+pub fn flows_for_model(a: &App) -> (Vec<String>, Vec<String>) {
+    let (_, draw, edit) = kinds(a);
+    (draw, if can_change(a) { edit } else { Vec::new() })
+}
+
+/// The workflows there are to pick from: for new pictures, or for changes.
+fn workflows(a: &App, edit: bool) -> Vec<PickItem> {
+    let (usual, draw, change) = kinds(a);
+    let names = if edit { change } else { draw };
+    let own = if edit { &a.settings.ext.edit_workflow } else { &a.settings.ext.image_workflow };
+    let first = if names.contains(&usual) { format!("QwkTray's default ({usual})") } else { names.first().map_or("None yet".to_string(), |n| format!("Automatic ({n})")) };
+    let mut out = vec![PickItem { id: s(""), name: first.into(), note: s("") }];
     out.extend(names.iter().map(|n| PickItem { id: n.as_str().into(), name: n.as_str().into(), note: s("") }));
     if !own.is_empty() && !names.contains(own) {
-        out.push(PickItem { id: own.as_str().into(), name: own.as_str().into(), note: s("not in the folder") });
+        out.push(PickItem { id: own.as_str().into(), name: own.as_str().into(), note: s("not usable here") });
     }
     out
 }
@@ -943,7 +1035,7 @@ fn make_from(a: &mut App, mut ask: ImageAsk, typed: &str, inputs: Vec<Picture>) 
 /// While a picture is made: say how far it is and show it so far, as the gateway tells (some image apps and older
 /// trays don't).
 fn follow(port: u16, job: String, what: String, cancel: Arc<AtomicBool>, done: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let over = || done.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst);
         let mut shown = what.clone();
         let mut looks = 0;
@@ -965,7 +1057,7 @@ fn follow(port: u16, job: String, what: String, cancel: Arc<AtomicBool>, done: A
                         let b = a.ui.global::<Bridge>();
                         b.set_preview(t.to_slint());
                         b.set_has_preview(true);
-                        if a.remote.is_some() || a.lan.is_some() {
+                        if a.seat != 0 {
                             a.hub.set_preview(raw.unwrap_or_default());
                             a.preview_no += 1;
                             a.remote_dirty = true;
@@ -1067,9 +1159,14 @@ fn start_pictures(a: &mut App, row: usize, mut ask: ImageAsk, count: u32, inputs
         return;
     };
     used(a, &model);
-    if ask.workflow.is_none() && !a.settings.ext.image_workflow.is_empty() {
-        ask.workflow = Some(a.settings.ext.image_workflow.clone());
-    }
+    let (model, flow) = match fitting(a, &model, ask.workflow.as_deref(), !inputs.is_empty(), a.job.as_ref().unwrap().call_row.is_some()) {
+        Ok(x) => x,
+        Err(e) => {
+            finish(a, &cancel, Err(e));
+            return;
+        }
+    };
+    ask.workflow = flow;
     let size = ask.size.clone().unwrap_or_else(|| a.settings.ext.image_size.clone());
     a.job.as_mut().unwrap().picture = Some((room.port, model.clone(), ask.prompt.clone()));
     a.session.messages[row].made = Some(SecureText::from_str(&ask.command(None)));
@@ -1077,7 +1174,7 @@ fn start_pictures(a: &mut App, row: usize, mut ask: ImageAsk, count: u32, inputs
     update_row(a, row);
     let tool = a.job.as_ref().unwrap().call_row.is_some();
     let work = ImageWork { inputs, room, model, ask, size, count };
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let c = cancel.clone();
         let r = work.run(&cancel, &move |p| {
             let c = c.clone();
@@ -1101,9 +1198,9 @@ fn start_pictures(a: &mut App, row: usize, mut ask: ImageAsk, count: u32, inputs
                 let list = seeds.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
                 let seed = if seeds.is_empty() { String::new() } else { format!(" · seed{} {list}", if seeds.len() > 1 { "s" } else { "" }) };
                 let text = if !work.inputs.is_empty() {
-                    if tool { "The picture was changed and the user sees the new one in the chat. You can't see it yourself.".into() } else { format!("*Changed with {}{seed}.*", work.model) }
+                    if tool { "Done: the picture was changed and the user sees the new one in the chat. You can't see it yourself. Don't make it again; answer the user now.".into() } else { format!("*Changed with {}{seed}.*", work.model) }
                 } else if tool {
-                    format!("The picture was made ({}) and the user sees it in the chat. You can't see it yourself.", work.size)
+                    format!("Done: the picture was made ({}) and the user sees it in the chat. You can't see it yourself. Don't make it again; answer the user now.", work.size)
                 } else {
                     format!("*Made with {} · {}{seed}.*", work.model, work.size.replace('x', " × "))
                 };
@@ -1402,11 +1499,11 @@ fn start_speech(a: &mut App, row: usize, ask: SpeechAsk) {
     a.session.messages[row].made = Some(SecureText::from_str(&made));
     let tool = a.job.as_ref().unwrap().call_row.is_some();
     // played as it comes, unless it was asked for from a phone (it plays there)
-    let sound = if a.from_phone { None } else { Some(start_player(a, row)) };
+    let sound = Some(start_player(a, row));
     let model = work.model.clone();
     let parts = whole(row, &ask.text);
     drop(ask);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let c = cancel.clone();
         let r = work.run(parts, &cancel, &|t| say(&cancel, t), &move |_, piece| {
             if let Some(tx) = &sound {
@@ -1442,7 +1539,7 @@ fn start_player(a: &mut App, index: usize) -> std::sync::mpsc::Sender<SecureBuf>
     a.reading = Some(Reading { index, cancel: cancel.clone(), heard: true });
     a.ui.global::<Bridge>().set_reading_index(index as i32);
     let c = cancel.clone();
-    sound::player(cancel, move || {
+    let ended = move || {
         tr("sound ended");
         crate::later(move |a| {
             if a.reading.as_ref().is_some_and(|r| Arc::ptr_eq(&r.cancel, &c)) {
@@ -1451,7 +1548,9 @@ fn start_player(a: &mut App, index: usize) -> std::sync::mpsc::Sender<SecureBuf>
                 crate::theater::quiet(a);
             }
         });
-    })
+    };
+    // (a device hears it itself: see `remote::Hub`)
+    if a.seat != 0 { a.hub.clone().player(cancel, ended) } else { sound::player(cancel, ended) }
 }
 
 /// The speaker button of row `index`: play its clip or read the reply, or stop if it's the one playing.
@@ -1502,7 +1601,7 @@ pub fn read_parts(a: &mut App, index: usize, work: SpeechWork, parts: Receiver<P
     let cancel = reading.cancel.clone();
     let c = cancel.clone();
     let chat = a.session.id;
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let kept: std::cell::RefCell<Vec<(usize, Clip)>> = Default::default();
         let at = std::cell::Cell::new(index);
         let quiet = std::cell::Cell::new(true);
@@ -1553,59 +1652,6 @@ pub fn read_parts(a: &mut App, index: usize, work: SpeechWork, parts: Receiver<P
     c
 }
 
-/// The remote page wants to hear reply `index` on its own device: its sound is made (or found) and published; this PC
-/// stays quiet. None: it doesn't anymore.
-pub fn listen(a: &mut App, index: Option<usize>) {
-    if let Some(c) = a.listen_job.take() {
-        c.store(true, Ordering::SeqCst);
-    }
-    (a.listen, a.listen_failed, a.remote_dirty) = (index, String::new(), true);
-    let Some(i) = index else { return };
-    let work = SpeechWork::new(a, &SpeechAsk::default()).filter(|_| can_speak(a));
-    let Some(m) = a.session.messages.get(i).filter(|m| m.role == Role::Assistant && !m.content.is_empty() && m.aside.is_none()) else { return };
-    if m.clip.is_some() && work.as_ref().is_none_or(|w| w.by() == m.heard) {
-        a.remote_pics_dirty = true;
-        return;
-    }
-    let text = speech_text(m.content.as_str());
-    let Some(work) = work.filter(|_| !text.trim().is_empty()) else {
-        a.listen_failed = "That can't be read aloud right now.".into();
-        return;
-    };
-    used(a, &work.model);
-    a.back.stop();
-    let cancel = Arc::new(AtomicBool::new(false));
-    a.listen_job = Some(cancel.clone());
-    let chat = a.session.id;
-    std::thread::spawn(move || {
-        let clip: std::cell::RefCell<Option<Clip>> = Default::default();
-        let r = work.run(whole(i, &text), &cancel, &|_| {}, &|_, piece| {
-            let mut c = clip.borrow_mut();
-            match c.as_mut() {
-                Some(c) => c.append(&piece),
-                None => *c = Some(Clip { wav: piece }),
-            }
-        });
-        let by = work.by();
-        crate::later(move |a| {
-            if !a.listen_job.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
-                return;
-            }
-            a.listen_job = None;
-            for m in a.last_media.iter_mut() {
-                m.1 = Instant::now();
-            }
-            match (r, clip.into_inner()) {
-                (Ok(()), Some(c)) if a.session.id == chat => keep_sounds(a, vec![(i, c)], &by),
-                (Err(e), _) => a.listen_failed = format!("It couldn't be read aloud: {e}."),
-                _ => {}
-            }
-            (a.remote_dirty, a.remote_pics_dirty) = (true, true);
-            swap::settle(a);
-        });
-    });
-}
-
 /// Keep what was read with its replies (in saved chats, in their sound file), so it's played again without a model.
 fn keep_sounds(a: &mut App, clips: Vec<(usize, Clip)>, by: &str) {
     let mut rows = Vec::new();
@@ -1633,6 +1679,8 @@ pub fn stop_reading(a: &mut App) {
     if let Some(r) = a.reading.take() {
         r.cancel.store(true, Ordering::SeqCst);
         a.ui.global::<Bridge>().set_reading_index(-1);
+        a.hub.hush();
+        a.remote_dirty = true;
     }
 }
 
@@ -1648,7 +1696,7 @@ pub fn reply_done(a: &mut App, index: usize) {
 fn run_plugin(a: &mut App, p: &Plugin, cmd: &str, arg: &str, typed: &str) {
     let g = grant(a, p);
     if a.mode == Mode::Temporary && !g.private {
-        banner(a, "error", &format!("{} is off in private chats. To allow it, turn on “In private chats” for it in Settings › Extensions (Advanced).", p.name));
+        banner(a, "error", &format!("{} is off in private chats. To allow it, turn on “In private chats” for it in Settings › Extensions › Plugins.", p.name));
         return;
     }
     // the request, built in locked memory
@@ -1679,26 +1727,28 @@ fn run_plugin(a: &mut App, p: &Plugin, cmd: &str, arg: &str, typed: &str) {
     let cancel = a.job.as_ref().unwrap().cancel.clone();
     let p = p.clone();
     let want = g.hash;
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         // the plugin must be what was approved: any change to its folder turns it off
         let r = match plugins::fingerprint(&p.dir) {
             Ok(h) if h == want => plugins::run(&p, &req, &cancel).map(|ans| Done { text: ans.text, images: ans.images, prompt: ans.prompt }).map_err(|e| format!("{} {e}.", p.name)),
-            Ok(_) => Err(format!("{} changed since you turned it on, so it didn't run and is off now. Look over the change, then turn it on again in Settings › Extensions.", p.name)),
+            Ok(_) => Err(format!("{} changed since you turned it on, so it didn't run and is off now. Look over the change, then turn it on again in Settings › Extensions › Plugins.", p.name)),
             Err(e) => Err(format!("{} couldn't be checked ({e}), so it didn't run.", p.name)),
         };
         let changed = r.as_ref().err().is_some_and(|e| e.contains("changed since"));
         let id = p.id.clone();
         crate::later(move |a| {
             if changed {
-                if let Some(g) = a.settings.ext.plugins.get_mut(&id) {
-                    g.on = false;
-                }
-                let _ = a.settings.save();
-                sync(a);
+                set_plugin_off(a, &id);
             }
             finish(a, &cancel, r);
         });
     });
+}
+
+/// An add-on's files aren't what was approved: it's off now.
+pub fn plugin_changed(a: &mut App, id: &str, name: &str) {
+    set_plugin_off(a, id);
+    banner(a, "error", &format!("{name} changed since you turned it on, so it's off now. Look over the change, then turn it on again in Settings › Extensions › Plugins."));
 }
 
 // ---- Settings › Extensions -------------------------------------------------------------------------------------
@@ -1727,15 +1777,21 @@ pub fn sync(a: &mut App) {
         .iter()
         .map(|p| {
             let g = grant(a, p);
+            let (status, links) = crate::addons::row(p);
             let cmds = p.commands.iter().map(|c| format!("/{}", c.name)).collect::<Vec<_>>().join(", ");
             PluginItem {
                 id: p.id.as_str().into(),
                 name: if p.version.is_empty() { p.name.as_str().into() } else { format!("{} {}", p.name, p.version).into() },
-                note: if p.description.is_empty() { cmds.clone().into() } else { format!("{} · {cmds}", p.description).into() },
+                note: [p.description.as_str(), cmds.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ").into(),
                 runs: format!("Runs {} · gets {}", p.run_line(), p.sees()).into(),
                 on: g.on,
                 private: g.private,
                 error: p.error.clone().unwrap_or_default().into(),
+                tools: !p.mcp.is_empty(),
+                can_make: crate::addons::can_make(a, p),
+                who: g.who.as_str().into(),
+                status: status.into(),
+                links,
             }
         })
         .collect();
@@ -1773,14 +1829,16 @@ pub fn sync(a: &mut App) {
     }
     b.set_html_on(e.html);
     b.set_html_net(e.html_net);
-    b.set_ext_image_workflows(ModelRc::new(VecModel::from(workflows(a))));
+    b.set_ext_image_workflows(ModelRc::new(VecModel::from(workflows(a, false))));
+    b.set_ext_edit_workflows(ModelRc::new(VecModel::from(workflows(a, true))));
+    b.set_ext_edit_workflow(a.settings.ext.edit_workflow.as_str().into());
     b.set_plugin_items(ModelRc::new(VecModel::from(items)));
     b.set_plugins_dir(plugins::dir().display().to_string().into());
     voices::sync(a);
     crate::hearing::sync(a);
     crate::theater::sync(a);
     crate::media::sync(a);
-    crate::image_apps::sync(a);
+    crate::addons::sync(a);
     sync_compose(a);
     crate::choices::sync_editor(a);
 }
@@ -1822,6 +1880,15 @@ pub fn set_image_workflow(a: &mut App, name: &str) {
     save(a);
 }
 
+pub fn set_edit_workflow(a: &mut App, name: &str) {
+    let n = name.trim();
+    if n.contains(['/', '\\']) || n.contains("..") || n.len() > 80 {
+        return;
+    }
+    a.settings.ext.edit_workflow = n.to_string();
+    save(a);
+}
+
 pub fn set_voice(a: &mut App, on: bool) {
     a.settings.ext.voice = on;
     if !on {
@@ -1840,7 +1907,7 @@ pub fn set_auto_read(a: &mut App, on: bool) {
     save(a);
 }
 
-/// Whether new chats let the model make pictures and speech.
+/// Whether new chats let the model make pictures.
 pub fn set_model_tools(a: &mut App, on: bool) {
     a.settings.ext.model_tools = on;
     // an empty chat is a new one
@@ -1892,7 +1959,7 @@ pub fn confirm_plugin_on(a: &mut App) {
     a.ui.global::<Bridge>().set_plugin_pending(s(""));
     let Some(p) = a.plugins.iter().find(|p| p.id == id).cloned() else { return };
     flash(a, &format!("Checking {}…", p.name));
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let h = plugins::fingerprint(&p.dir);
         crate::later(move |a| match h {
             Ok(hash) => {
@@ -1900,6 +1967,7 @@ pub fn confirm_plugin_on(a: &mut App) {
                 g.on = true;
                 g.hash = hash;
                 save(a);
+                crate::addons::afresh(a);
                 flash(a, &format!("{} is on", p.name));
             }
             Err(e) => banner(a, "error", &format!("{} couldn't be turned on: {e}.", p.name)),
@@ -1918,12 +1986,14 @@ pub fn set_plugin_off(a: &mut App, id: &str) {
         g.on = false;
     }
     save(a);
+    crate::addons::keep(a);
 }
 
 pub fn set_plugin_private(a: &mut App, id: &str, on: bool) {
     let g = a.settings.ext.plugins.entry(id.to_string()).or_default();
     g.private = on;
     save(a);
+    crate::addons::keep(a);
 }
 
 pub fn open_plugins(a: &mut App) {
@@ -1936,6 +2006,7 @@ pub fn open_plugins(a: &mut App) {
 pub fn reload_plugins(a: &mut App) {
     a.plugins = plugins::load();
     save(a);
+    crate::addons::afresh(a);
     flash(a, &format!("{} plugin{} found", a.plugins.len(), if a.plugins.len() == 1 { "" } else { "s" }));
 }
 
@@ -1958,5 +2029,33 @@ mod tests {
         assert_eq!(c, vec!["One.", "Two is longer!", "Three? Four"]);
         let long = "word ".repeat(100);
         assert!(chunks(&long, 50).iter().all(|p| p.len() <= 50));
+    }
+
+    #[test]
+    fn the_workflow_fits_what_is_asked() {
+        let l = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (draw, edit) = (l(&["default", "slow"]), l(&["edit"]));
+        let go = |own: &str, own_edit: &str, model: &str, asked: Option<&str>, change: bool, by_model: bool| pick_flow(own, own_edit, "default", &draw, &edit, model, asked, change, by_model);
+        let yes = |m: &str, f: Option<&str>| Ok((m.to_string(), f.map(str::to_string)));
+        // whatever is picked, a new picture is drawn and a change takes the picture
+        assert_eq!(go("", "", "comfyui", None, false, true), yes("comfyui", None));
+        assert_eq!(go("slow", "", "comfyui", None, false, true), yes("comfyui", Some("slow")));
+        assert_eq!(go("edit", "", "comfyui", None, false, true), yes("comfyui", None));
+        assert_eq!(go("slow", "", "comfyui", None, true, true), yes("comfyui", Some("edit")));
+        assert_eq!(go("", "", "comfyui:edit", None, false, false), yes("comfyui", None));
+        assert_eq!(go("", "", "comfyui:slow", None, false, false), yes("comfyui:slow", None));
+        assert_eq!(go("", "", "comfyui:slow", None, true, false), yes("comfyui", Some("edit")));
+        // a model that names the wrong one gets the right one; the user is told
+        assert_eq!(go("", "", "comfyui", Some("edit"), false, true), yes("comfyui", None));
+        assert_eq!(go("", "", "comfyui", Some("slow"), false, true), yes("comfyui", Some("slow")));
+        assert!(go("", "", "comfyui", Some("edit"), false, false).is_err() && go("", "", "comfyui", Some("slow"), true, false).is_err());
+        assert_eq!(go("", "", "swarmui:some-model", None, false, false), yes("swarmui:some-model", None));
+        assert!(pick_flow("", "", "default", &draw, &[], "comfyui", None, true, true).is_err());
+    }
+
+    #[test]
+    fn one_picture_unless_more_are_asked_for() {
+        assert!(!several("draw me a lighthouse at dusk") && !several("make a picture of 1 cat") && !several("photo of a dog in 1999"));
+        assert!(several("make two pictures of a cat") && several("3 variations please") && several("a few images of boats") && several("one more"));
     }
 }

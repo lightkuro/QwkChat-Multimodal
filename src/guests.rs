@@ -221,7 +221,7 @@ impl Guests {
         };
         self.changed.notify_all();
         let (me, token) = (self.clone(), token.to_string());
-        std::thread::spawn(move || {
+        crate::seats::spawn(move || {
             let mut last = Instant::now() - Duration::from_secs(1);
             // (theirs is replaced by the worker's copy as it grows; `mine` tells whether it's still the same turn)
             let put = |s: &Session, status: &str, done: bool| {
@@ -356,11 +356,11 @@ pub fn empty_text() -> SecureText {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::api::{Dialect, Sampling, Thinking};
 
-    fn rules(max: usize) -> Rules {
+    pub fn rules(max: usize) -> Rules {
         let ask = |m: &str| Ask { port: 1, model: m.into(), name: m.to_uppercase(), dialect: Dialect::LlamaCpp, instructions: SecureText::from_str("secret instructions"), sampling: Sampling::default(), switches: Vec::new(), thinking: Thinking::default(), offer: Default::default(), web: None };
         let asks = [(("".into(), "a".into()), ask("a")), (("".into(), "b".into()), ask("b")), (("w".into(), "c".into()), ask("c"))].into();
         Rules { on: true, max, models: vec![("a".into(), "A".into()), ("b".into(), "B".into())], agents: vec![no_agent(), ("w".into(), "Writer".into(), "c".into())], asks, color: "blue".into() }

@@ -236,7 +236,7 @@ pub fn settle(a: &mut App) {
     if a.displaced.is_none() || a.session.compose != Compose::Chat || a.closing {
         return;
     }
-    a.back.start(slint::TimerMode::SingleShot, BACK_AFTER, || app(bring_back));
+    a.back.start(slint::TimerMode::SingleShot, BACK_AFTER, crate::seats::seated(|| app(bring_back)));
 }
 
 /// Nothing to bring back anymore (a message loads the model itself, or the chat is gone).
@@ -260,7 +260,7 @@ fn bring_back(a: &mut App) {
     a.displaced = None;
     a.coming_back = true;
     a.ui.global::<Bridge>().set_status_text(format!("Loading {} again…", crate::choices::the_model(a)).into());
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         // another app may have taken the GPU meanwhile: then it keeps it, and the next message loads our model
         let free = server::gateway_models(room.port).is_some_and(|l| only_ours(&must_go(&l, &id, &room.fresh, room.gpu), &room.mine));
         if free {

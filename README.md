@@ -9,16 +9,19 @@ A private chat window for the AI models running on your own PC. It's the compani
 ## What it does
 
 - **Saved chats or temporary ones.** Saved chats have a list and folders. A temporary chat is tinted so you can tell, and is never written to disk: when you clear or close it, it's wiped from memory and its models are unloaded.
-- **Pick a model for each chat.** QwkTray loads it when you send something, or already while you type if you turn Autostart on. Pin the models you use most and sort the rest into folders.
+- **Pick a model for each chat.** QwkTray loads it when you send something, or already while you type if you turn on Load while I type. Pin the models you use most and sort the rest into folders.
 - **See how full the context is,** and compact a long chat into a summary to free it up.
 - **Agents:** your own instructions, with a model, thinking level and voice of their own if you like.
 - **Files to look at and listen to:** attach pictures, recordings and videos, for models that can read them.
-- **Web search,** off until you turn it on. Searches go through your own SearXNG, directly or through Tor, your VPN or a proxy.
+- **Web search,** off until you turn it on. It works without setting anything up, or through your own SearXNG in Docker: directly, or over Tor, your VPN or a proxy. You can also use a SearXNG you run elsewhere, or a key from Exa, Tavily or Brave Search.
 - **Pictures and speech** from the models you have in QwkTray. Have replies read aloud, or talk with the microphone.
-- **On your phone:** open the chat from another device over Tailscale or your home network. Off by default.
+- **On your phone:** use QwkChat from another device over Tailscale or your home network, with chats of its own beside the window on your PC. Off by default.
+- **Write ahead:** messages you send while a reply is coming wait in line. Send one now, edit it or cancel it.
+- **Theater (experimental, off by default):** two agents play a scene and you direct.
 - **Formulas, tables and coloured code** in replies. Running code is off by default.
 - **Plugins:** add your own slash commands.
 - **Looks:** six themes, each light and dark, your choice of fonts and a chat list that folds away (Ctrl+B).
+- **Find a setting:** Ctrl+F in Settings looks through all of them.
 
 ### Switch models from the chat
 
@@ -54,7 +57,7 @@ The sun or moon at the top switches between light and dark, or it can follow Win
 
 - Windows. It's made on Windows 11.
 - **QwkTray**, with at least one model set up. QwkChat doesn't run models itself. Without QwkTray it opens, and you can read your saved chats, but there's nothing to answer you.
-- For web search and for running code in a container: [Docker Desktop](https://www.docker.com/products/docker-desktop/). The rest works without it.
+- For the most private web search and for running code in a container: [Docker Desktop](https://www.docker.com/products/docker-desktop/). The rest works without it. Without Docker, web search asks Exa and DuckDuckGo from the app itself.
 
 What a chat can do depends on the model: reading pictures, listening to sound and using tools (web search, for one) each need a model that supports it.
 
@@ -93,8 +96,9 @@ The program isn't code-signed, so Windows SmartScreen may warn you about a copy 
 - **Deleting is best effort.** Files are overwritten before they're deleted, and so are the plain ones when you turn encryption on. SSDs and backups can still hold copies, and so can parts of the disk where a chat was saved earlier.
 - **A temporary chat is kept in memory only.** Windows, drivers or a crash report can still hold traces the app can't wipe, and if Windows ends the app by force, its model stays loaded until it's unloaded another way.
 - **Web search goes online.** Search engines get the search words, and websites see that a page was opened. The words are chosen by the model, so they can contain things from your chat.
-- **Remote access shows the open chat to other devices.** It asks for a pairing code. If you turn the code off, anyone who can open the address can read and use that chat, which on a home network means anyone on that network. Plain http on a home network can also be read along, so choose the encrypted option there. It uses a certificate made on your PC, which browsers warn about: compare the fingerprint with the one in Settings before you type a code or the password of your saved chats.
-- **A device paired with the code (or in your own Tailscale account) counts as yours.** It can also change common settings and unencrypted agents, and list your saved chats if you turn that on on the PC. Locked folders, encrypted agents, protection, remote access, running code and plugins stay on the PC. For visitors, use guest mode instead of giving out the code.
+- **Remote access opens QwkChat to your other devices.** It asks for a pairing code. If you turn the code off, anyone who can open the address gets a private chat with your models (never your own chats), which on a home network means anyone on that network. Plain http on a home network can also be read along, so choose the encrypted option there. It uses a certificate made on your PC, which browsers warn about: compare the fingerprint with the one in Settings before you type a code or the password of your saved chats.
+- **A device paired with the code, or in your own Tailscale account, counts as yours.** It can do nearly everything the window can: open, rename and delete saved chats, edit agents, and change settings, including running code and plugins. Locked folders ask for their password, which is never taken over plain http. Encryption and its password stay on the PC. For visitors, use guest mode instead of giving out the code. To hide your saved chats from the phone page, turn off Settings › Remote access › Saved chats on phone.
+- **Inviting friends online is off until you turn it on** (Settings › Remote access › Guests). It opens a public address through Tailscale Funnel, on a port of its own. Only someone with the invite link gets in, and only to a guest chat: that address has no way to sign in as you, see your chats or change settings. It closes after the time you pick and when QwkChat closes. Friends use your PC's models, and the replies are made on your PC, so send the link only to people you trust.
 - **Plugins, and code run on "This PC", can do anything you can.** Both are off by default. Only use what you trust.
 
 QwkChat keeps its chats and settings in `%LOCALAPPDATA%\QwkChat`.

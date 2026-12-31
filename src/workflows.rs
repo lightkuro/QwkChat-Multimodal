@@ -114,7 +114,7 @@ fn add(a: &mut App, file: &std::path::Path) -> Result<String, String> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{name}.json"))) {
             Ok(mut f) => {
                 std::io::Write::write_all(&mut f, ready.as_bytes()).map_err(|e| format!("The workflow couldn't be saved ({e})."))?;
-                crate::extensions::set_image_workflow(a, &name);
+                if ready.contains("{{image}}") { crate::extensions::set_edit_workflow(a, &name) } else { crate::extensions::set_image_workflow(a, &name) }
                 return Ok(name);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -135,19 +135,6 @@ pub fn from_file(a: &mut App) {
             flash(a, &format!("Added “{name}”"));
         }
         Err(e) => b.set_workflow_error(e.into()),
-    }
-}
-
-/// A chat with the image apps' helper, its first message begun.
-pub fn with_model(a: &mut App) {
-    if crate::busy(a) {
-        flash(a, "Wait for the reply to finish (or stop it) first");
-        return;
-    }
-    a.ui.global::<Bridge>().set_workflow_add(false);
-    a.ui.global::<Bridge>().set_settings_open(false);
-    if crate::image_apps::helper_chat(a) {
-        crate::extensions::fill(a, "Make a ComfyUI workflow for ");
     }
 }
 

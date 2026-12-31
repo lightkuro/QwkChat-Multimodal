@@ -278,7 +278,6 @@ pub fn make_pictures(a: &mut App) {
         Ok(q) => {
             b.set_pg_error("".into());
             let typed = q.prompt.clone();
-            a.from_phone = false;
             extensions::make_pictures(a, q, &typed);
         }
         Err(e) => b.set_pg_error(e.into()),
@@ -297,7 +296,6 @@ pub fn say_it(a: &mut App) {
         return;
     }
     b.set_pg_error("".into());
-    a.from_phone = false;
     extensions::speech_asked(a, text.trim(), text.trim());
 }
 

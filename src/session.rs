@@ -232,8 +232,11 @@ pub struct Session {
     pub thinking: Thinking,
     /// web search offered to the model in this chat (off for every new chat)
     pub search: bool,
-    /// the model may make pictures and speech in this chat
+    /// the model may make pictures in this chat
     pub create: bool,
+    /// the model knows of the voice in this chat: how to write for it, and that it can make clips (None: as its agent
+    /// says)
+    pub knows_voice: Option<bool>,
     /// conversation mode: short replies, spoken aloud
     pub talk: bool,
     /// this chat's own voice (a library id) and voice model ("" for each: the agent's, or Settings')
@@ -274,6 +277,7 @@ impl Session {
             thinking: Thinking::default(),
             search: false,
             create: false,
+            knows_voice: None,
             talk: false,
             voice: String::new(),
             voice_model: String::new(),

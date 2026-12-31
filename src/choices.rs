@@ -61,6 +61,35 @@ fn gb(x: f64) -> String {
     if x >= 10.0 { format!("{x:.0} GB") } else { format!("{x:.1} GB") }
 }
 
+/// "32K", "1M"
+fn tokens(n: u64) -> String {
+    let k = if n % 1000 == 0 { 1000 } else { 1024 };
+    match (n + k / 2) / k {
+        0 => n.to_string(),
+        t if t >= 1000 && t % k == 0 => format!("{}M", t / k),
+        t => format!("{t}K"),
+    }
+}
+
+/// Ask the gateway how much context each model has, for the list. (Again whenever the list changes, as it does when a
+/// model loads: the size may have been set anew in QwkTray.)
+pub fn fetch_sizes(a: &mut App) {
+    let Some(port) = a.gateway else { return };
+    let ids: Vec<String> = a.models.iter().filter(|m| m.kind == "text").map(|m| m.id.clone()).collect();
+    crate::seats::spawn(move || {
+        let sizes: std::collections::HashMap<_, _> = ids.into_iter().filter_map(|id| server::gateway_details(port, &id).and_then(|d| Some((d.ctx.filter(|&c| c > 0)?, d.max_ctx))).map(|s| (id, s))).collect();
+        crate::later(move |a| {
+            // (an answer that didn't come takes nothing away)
+            let before = a.sizes.clone();
+            a.sizes.extend(sizes);
+            if a.sizes != before {
+                sync_models(a);
+                sync_options(a);
+            }
+        });
+    });
+}
+
 fn model_items(a: &App) -> Vec<PickItem> {
     let current = a.models.iter().find(|m| m.current).map(|m| m.name.clone()).unwrap_or_else(|| if a.gateway.is_some() { String::new() } else { a.endpoint.name.clone() });
     let mut out = vec![PickItem {
@@ -73,11 +102,14 @@ fn model_items(a: &App) -> Vec<PickItem> {
         if m.loaded {
             note.push("loaded".to_string());
         }
+        if let Some((ctx, _)) = a.sizes.get(&m.id) {
+            note.push(format!("{} context", tokens(*ctx)));
+        }
         if m.vram_gb > 0.0 {
             note.push(gb(m.vram_gb));
         }
         if m.large && !m.loaded {
-            note.push("unloads other models".into());
+            note.push("unloads others".into());
         }
         if m.policy == "manual" && !m.loaded {
             note.push("manual: load it from QwkTray".into());
@@ -252,7 +284,7 @@ pub fn fetch_details(a: &mut App, id: &str) {
     }
     a.details.insert(id.to_string(), None);
     let id = id.to_string();
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let d = server::gateway_details(port, &id);
         crate::later(move |a| {
             if d.is_some() {
@@ -584,7 +616,7 @@ pub fn folder_agents(a: &mut App, id: &str) {
 /// Keep a folder's agents where the folder keeps things.
 pub fn store_folder(a: &App, folder: u64) -> Result<(), String> {
     match &a.vault {
-        Some(v) if folder != 0 && v.folder(folder).is_some() => v.save_folder_agents(folder, a.agents.folder_json(folder)).map_err(|e| e.to_string()),
+        Some(v) if folder != 0 && v.folder(folder).is_some() => v.save_folder_agents(folder, a.agents.folder_json(folder)).map_err(|e| e.to_string()).inspect(|_| crate::seats::tell(crate::shared_changed)),
         _ => Ok(()),
     }
 }
@@ -604,6 +636,10 @@ pub fn places(a: &App) -> Vec<PickItem> {
 }
 
 pub fn store_agents(a: &App) -> Result<(), String> {
+    write_agents(a).inspect(|_| crate::seats::tell(crate::shared_changed))
+}
+
+fn write_agents(a: &App) -> Result<(), String> {
     if !a.agents.vault_read {
         return a.agents.save_plain();
     }
@@ -627,14 +663,22 @@ pub fn pick_agent(a: &mut App, id: &str) {
         return;
     }
     let Some(ag) = a.agents.get(id).cloned() else { return };
+    // a model the user picked themself stays; one that came with the agent before goes with it
+    let before = a.agents.for_chat(&a.session.agent).model.clone();
+    let picked = !a.session.model.is_empty() && a.session.model != a.settings.default_model && a.session.model != before;
     a.session.agent = if ag.is_default() { String::new() } else { ag.id.clone() };
     if let Some(e) = ag.effort {
         a.session.thinking.effort = e;
     }
+    // (whether it knows of the voice is as the new agent says)
+    a.session.knows_voice = None;
     sync_agents(a);
-    if !ag.model.is_empty() && a.gateway.is_some() && ag.model != a.session.model {
-        a.session.model = ag.model.clone();
+    let want = if picked { a.session.model.clone() } else if ag.model.is_empty() { a.settings.default_model.clone() } else { ag.model.clone() };
+    if a.gateway.is_some() && want != a.session.model {
+        a.session.model = want;
         point_at_model(a);
+    } else if picked && !ag.model.is_empty() && ag.model != a.session.model {
+        flash(a, "This chat keeps the model you picked");
     }
     sync_thinking(a);
     // (its switches, and the models for its pictures and speech)
@@ -662,6 +706,19 @@ pub fn edit_agent(a: &mut App, id: &str) {
     show_agent(a, id, ag);
     sync_agents(a);
     a.ed_before = editor_text(a);
+}
+
+/// The editor, from the chat's agent menu. Changes to another agent that aren't saved yet come first.
+pub fn agent_page(a: &mut App, id: &str) {
+    let b = a.ui.global::<Bridge>();
+    b.set_settings_tab(s("agents"));
+    b.set_settings_open(true);
+    let open = b.get_ed_id();
+    if open.is_empty() || editor_text(a).as_str() == a.ed_before.as_str() {
+        edit_agent(a, id);
+    } else if open != id {
+        b.set_ed_leaving(true);
+    }
 }
 
 /// A new agent that starts as a copy of `from`: everything but its name, and kept in the same place (a copy of an
@@ -706,6 +763,7 @@ fn show_agent(a: &mut App, id: &str, ag: Agent) {
     b.set_ed_voice_model(ag.voice_model.as_str().into());
     b.set_ed_voice_name(ag.voice_name.as_str().into());
     b.set_ed_voice_style(ag.voice_style.as_str().into());
+    b.set_ed_knows_voice(ag.knows_voice);
     b.set_ed_error(s(""));
     a.ed_switches = ag.switches;
     fetch_details(a, &ag.model);
@@ -720,7 +778,7 @@ fn editor_text(a: &App) -> SecureText {
         t.push_str(&x);
         t.push_str("\u{1}");
     }
-    t.push_str(&format!("{:?}{}", a.ed_switches, b.get_ed_sub()));
+    t.push_str(&format!("{:?}{}{}", a.ed_switches, b.get_ed_sub(), b.get_ed_knows_voice()));
     t
 }
 
@@ -883,6 +941,7 @@ pub fn save_agent(a: &mut App) {
         ag.voice_model = b.get_ed_voice_model().to_string();
         ag.voice_name = b.get_ed_voice_name().trim().to_string();
         ag.voice_style = b.get_ed_voice_style().trim().to_string();
+        ag.knows_voice = b.get_ed_knows_voice();
         ag.sub = b.get_ed_sub();
         ag.about = b.get_ed_about().trim().to_string();
     }
@@ -984,6 +1043,11 @@ pub fn sync_options(a: &mut App) {
     b.set_use_gateway(a.settings.use_gateway);
     b.set_opt_model(id.as_str().into());
     b.set_opt_switches(ModelRc::new(VecModel::from(switches)));
+    b.set_opt_context(match a.sizes.get(&id) {
+        Some((ctx, Some(max))) if max > ctx => format!("{} tokens (made for up to {})", tokens(*ctx), tokens(*max)),
+        Some((ctx, _)) => format!("{} tokens", tokens(*ctx)),
+        None => String::new(),
+    }.into());
     b.set_opt_temp(num(o.sampling.temperature));
     b.set_opt_top_p(num(o.sampling.top_p));
     b.set_opt_top_k(int(o.sampling.top_k));
@@ -1094,6 +1158,12 @@ pub fn reload_profiles(a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_sizes_as_people_write_them() {
+        let all = [(24576, "24K"), (65536, "64K"), (524288, "512K"), (1048576, "1M"), (128000, "128K"), (1000000, "1M"), (100, "100")];
+        assert!(all.iter().all(|(n, t)| tokens(*n) == *t), "{:?}", all.map(|(n, _)| tokens(n)));
+    }
 
     #[test]
     fn the_model_menu_has_pins_folders_and_the_rest() {

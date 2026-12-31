@@ -301,6 +301,18 @@ pub fn event(e: &winit::event::WindowEvent) -> bool {
                 }
                 return true;
             }
+            // (in Settings: to its "Find a setting")
+            if c.eq_ignore_ascii_case("f") {
+                if event.state.is_pressed() && !event.repeat {
+                    crate::later(|a| {
+                        let b = a.ui.global::<Bridge>();
+                        if b.get_settings_open() {
+                            b.set_find_focus(b.get_find_focus() + 1);
+                        }
+                    });
+                }
+                return true;
+            }
             let by = match c.as_str() {
                 "+" | "=" => 1,
                 "-" | "_" => -1,

@@ -26,7 +26,6 @@ const SAMPLE_TEXT: &str = "Hello, it's good to hear from you. I was just thinkin
 /// The voice when nothing at all is said about it.
 const PLAIN_VOICE: &str = "A clear, natural, friendly adult voice, close to the microphone, unhurried.";
 /// The second voice of a scene when neither agent has one of its own.
-#[cfg(feature = "theater")]
 pub const OTHER_VOICE: &str = "A deep, relaxed older man's voice, close to the microphone, a little gravelly.";
 const DESIGN_SEED: u64 = 42;
 /// A recording longer than this only slows every sentence down.
@@ -455,7 +454,8 @@ pub fn actions(md: &str) -> String {
 }
 
 /// What a model is told in a spoken chat, in parts: how to talk (in a chat, or in a scene), then what the voice model
-/// can do. (key, the name in Settings, the text unless the user changed it)
+/// can do. (key, the name in Settings, the text unless the user changed it.) The last three are where a voice model's
+/// own instructions start from: those have the key `model:<its id>`.
 pub const NOTES: [(&str, &str, &str); 5] = [
     ("talk", "Conversation", "This is a spoken conversation: your reply is read aloud by a voice model, and the user may be speaking to you. Talk the way people do: usually one to three short sentences, plain words, contractions, and a question back when it helps. No lists, headings, tables, emoji, links or other formatting, and write numbers and symbols the way they're said."),
     ("scene", "Theater", "Your lines are said out loud by a voice model. Write only the words you say, the way people talk: plain words, contractions, no lists, emoji, links or formatting, and numbers and symbols the way they're said."),
@@ -464,32 +464,61 @@ pub const NOTES: [(&str, &str, &str); 5] = [
     ("other", "Added for other voices", "Everything you write is heard, so never write actions, descriptions, sounds or stage directions, in brackets or between *stars*."),
 ];
 
+const MODEL: &str = "model:";
+
 fn usual(part: &str) -> &'static str {
-    NOTES.iter().find(|n| n.0 == part).map_or("", |n| n.2)
+    let key = match part.strip_prefix(MODEL).map(backend) {
+        None => part,
+        Some(Backend::Breeze) => "breeze",
+        Some(Backend::Drama) => "drama",
+        Some(_) => "other",
+    };
+    NOTES.iter().find(|n| n.0 == key).map_or("", |n| n.2)
+}
+
+/// A part as it counts now: the user's text, or the usual one.
+fn text_of<'a>(part: &str, own: &'a BTreeMap<String, String>) -> &'a str {
+    // (these texts were kept for a kind of voice model once, not for each)
+    let kind = || own.get(NOTES.iter().find(|n| n.2 == usual(part))?.0).filter(|_| part.starts_with(MODEL));
+    own.get(part).or_else(kind).map_or(usual(part), |t| t.as_str())
+}
+
+/// How to write for this voice model.
+pub fn rule<'a>(model: &str, own: &'a BTreeMap<String, String>) -> &'a str {
+    text_of(&format!("{MODEL}{model}"), own)
 }
 
 /// What the model is told about speaking, in a chat that's spoken (`scene`: it plays a part in one). `own`: the parts
 /// the user wrote.
-pub fn note(b: Option<Backend>, scene: bool, own: &BTreeMap<String, String>) -> String {
-    let part = |k: &str| own.get(k).map_or(usual(k), |t| t.trim()).to_string();
-    let rule = match b {
-        Some(Backend::Breeze) => "breeze",
-        Some(Backend::Drama) => "drama",
-        _ => "other",
-    };
-    let parts = [part(if scene { "scene" } else { "talk" }), part(rule)];
-    parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
+pub fn note(model: Option<&str>, scene: bool, own: &BTreeMap<String, String>) -> String {
+    let parts = [text_of(if scene { "scene" } else { "talk" }, own), model.map_or(usual("other"), |m| rule(m, own))];
+    parts.into_iter().map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// Settings: the parts of the conversation prompt, and the one being looked at.
+/// Settings: every voice model's instructions and the ones for spoken chats, and the one being looked at.
 pub fn sync_notes(a: &App) {
     let b = a.ui.global::<Bridge>();
     let own = &a.settings.ext.talk_notes;
-    let items: Vec<PickItem> = NOTES.iter().filter(|n| n.0 != "scene" || cfg!(feature = "theater")).map(|n| PickItem { id: n.0.into(), name: n.1.into(), note: if own.contains_key(n.0) { "changed" } else { "" }.into() }).collect();
+    let changed = |k: &str| text_of(k, own) != usual(k);
+    let item = |id: String, name: &str| PickItem { note: if changed(&id) { "changed" } else { "" }.into(), id: id.into(), name: name.into() };
+    let mut items: Vec<PickItem> = slint::Model::iter(&b.get_ext_voice_items()).filter(|v| !v.id.is_empty()).map(|v| item(format!("{MODEL}{}", v.id), &v.name)).collect();
+    let models = !items.is_empty();
+    items.push(item("talk".into(), "Every spoken chat"));
+    if a.settings.ext.theater {
+        items.push(item("scene".into(), "Theater"));
+    }
+    // (at first: the voice model in use)
+    let mut part = b.get_note_part();
+    if !items.iter().any(|i| i.id == part) {
+        let used = crate::extensions::voice_model(a, None).map(|m| format!("{MODEL}{m}")).unwrap_or_default();
+        part = items.iter().find(|i| i.id == used.as_str()).unwrap_or(&items[0]).id.clone();
+        if models {
+            b.set_note_part(part.clone());
+        }
+    }
     b.set_note_parts(ModelRc::new(VecModel::from(items)));
-    let part = b.get_note_part();
-    b.set_note_changed(own.contains_key(part.as_str()));
-    let text = own.get(part.as_str()).map_or(usual(&part), |t| t);
+    b.set_note_changed(changed(&part));
+    let text = text_of(&part, own);
     if b.get_note_text().as_str() != text {
         b.set_note_text(text.into());
     }
@@ -497,14 +526,17 @@ pub fn sync_notes(a: &App) {
 
 /// The user rewrote a part (`None`: back to the usual text). It counts from the next message.
 pub fn set_note(a: &mut App, part: &str, text: Option<&str>) {
-    if usual(part).is_empty() {
+    let usual = usual(part);
+    if usual.is_empty() {
         return;
     }
     let own = &mut a.settings.ext.talk_notes;
-    match text.filter(|t| *t != usual(part)) {
-        Some(t) => own.insert(part.to_string(), t.to_string()),
-        None => own.remove(part),
-    };
+    own.remove(part);
+    let text = text.unwrap_or(usual);
+    // (what it falls back to may be another text of the user's)
+    if text_of(part, own) != text {
+        own.insert(part.to_string(), text.to_string());
+    }
     if let Err(e) = a.settings.save() {
         flash(a, &format!("The settings couldn't be saved ({e})."));
     }
@@ -692,8 +724,15 @@ fn len_label(secs: f64) -> String {
 }
 
 pub fn sync(a: &mut App) {
-    crate::clips::sync(a);
+    let extra = extras(a).map(|(p, _)| &p.recordings);
+    let (link, button, tip) = extra.clone().find(|r| !r.link.is_empty()).map(|r| (r.link.clone(), r.button.clone(), r.tip.clone())).unwrap_or_default();
+    let files = extra.clone().any(|r| !r.files.is_empty());
+    drop(extra);
     let b = a.ui.global::<Bridge>();
+    b.set_vo_files(files);
+    b.set_vo_link(link.into());
+    b.set_vo_link_button(button.into());
+    b.set_vo_link_tip(tip.into());
     b.set_vo_sample_usual(SAMPLE_TEXT.into());
     // (only models that can make a speaker from a description)
     let makers: Vec<PickItem> = a.models.iter().filter(|m| m.kind == "voice" && backend(&m.id) != Backend::Plain).map(|m| PickItem { id: m.id.as_str().into(), name: m.name.as_str().into(), note: Default::default() }).collect();
@@ -721,7 +760,13 @@ pub fn sync(a: &mut App) {
     crate::talk::sync_voice(a);
 }
 
+/// Another seat changed them (the ones kept with the chats are read by `load_vault_agents`).
+pub fn read_again(a: &mut App) {
+    a.voices.list = load();
+}
+
 fn reload(a: &mut App) {
+    crate::seats::tell(crate::shared_changed);
     a.voices.list = load();
     let folders: Vec<u64> = a.vault.as_ref().map(|v| v.folders().iter().map(|f| f.id).filter(|f| v.folder_open(*f)).collect()).unwrap_or_default();
     for f in std::iter::once(0).chain(folders) {
@@ -770,7 +815,7 @@ pub fn make_takes(a: &mut App, about: &str) {
     let mine = |a: &App, c: &Arc<AtomicBool>| a.voices.busy.as_ref().is_some_and(|b| Arc::ptr_eq(b, c));
     let status = |text: String| crate::later(move |a| a.ui.global::<Bridge>().set_vo_status(text.into()));
     status("Loading the voice model…".into());
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let gone = swap::make_room(&room, &model, &swap::flag(&cancel), &|t| status(t.to_string()));
         crate::later(move |a| swap::gone(a, &gone));
         let mut seed = [0u8; 4];
@@ -872,14 +917,15 @@ pub fn play(a: &mut App, id: &str) {
     let cancel = Arc::new(AtomicBool::new(false));
     a.voices.playing = Some((id.to_string(), cancel.clone()));
     let c = cancel.clone();
-    let tx = sound::player(cancel, move || {
+    let ended = move || {
         crate::later(move |a| {
             if a.voices.playing.as_ref().is_some_and(|p| Arc::ptr_eq(&p.1, &c)) {
                 a.voices.playing = None;
                 sync(a);
             }
         });
-    });
+    };
+    let tx = if a.seat != 0 { a.hub.clone().player(cancel, ended) } else { sound::player(cancel, ended) };
     let _ = tx.send(s.wav);
     sync(a);
 }
@@ -952,7 +998,7 @@ pub fn open_source(a: &mut App, what: &str, get: impl FnOnce(&AtomicBool, &dyn F
     a.voices.busy = Some(cancel.clone());
     a.ui.global::<Bridge>().set_vo_status(what.into());
     sync(a);
-    std::thread::spawn(move || {
+    crate::seats::spawn(move || {
         let mine = cancel.clone();
         let r = get(&cancel, &|t| {
             let (t, c) = (t.to_string(), mine.clone());
@@ -998,9 +1044,41 @@ fn show_it(a: &App) {
     b.set_vo_shown(b.get_vo_shown() + 1);
 }
 
+/// The plugins that add to this page, and may now: each with the fingerprint it was approved with.
+fn extras(a: &App) -> impl Iterator<Item = (&crate::plugins::Plugin, &str)> + Clone {
+    let private = a.mode == crate::session::Mode::Temporary;
+    a.plugins.iter().filter(|p| p.error.is_none()).filter_map(move |p| a.settings.ext.plugins.get(&p.id).filter(|g| g.on && (g.private || !private)).map(|g| (p, g.hash.as_str())))
+}
+
+/// Have a plugin get the sound a link leads to, and open it for cropping.
+pub fn fetch_link(a: &mut App, link: &str) {
+    let link = link.trim().to_string();
+    let Some((p, hash)) = extras(a).find(|(p, _)| !p.recordings.link.is_empty()).map(|(p, h)| (p.clone(), h.to_string())) else { return sync(a) };
+    if link.is_empty() {
+        return;
+    }
+    open_source(a, "Fetching its sound…", move |cancel, say| {
+        if crate::plugins::fingerprint(&p.dir)? != hash {
+            let why = format!("{} changed since you turned it on.", p.name);
+            crate::later(move |a| crate::extensions::plugin_changed(a, &p.id, &p.name));
+            return Err(why);
+        }
+        let mut b = [0u8; 8];
+        let _ = getrandom::fill(&mut b);
+        let dir = std::env::temp_dir().join(format!("qwkchat-clip-{:016x}", u64::from_le_bytes(b)));
+        std::fs::create_dir(&dir).map_err(|e| format!("There's no room for it ({e})."))?;
+        let got = crate::plugins::recording(&p, &link, &dir, cancel).map_err(|e| if e == "stopped" { e } else { format!("{}: {e}", p.name) }).and_then(|(file, title)| {
+            say("Reading it…");
+            read_source(&file, cancel).map(|s| (s, title, String::new()))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        got
+    });
+}
+
 pub fn import(a: &mut App) {
     error(a, "");
-    let more = if crate::clips::FILES.is_empty() { String::new() } else { format!(";{}", crate::clips::FILES) };
+    let more: String = extras(a).flat_map(|(p, _)| &p.recordings.files).map(|k| format!(";*.{k}")).collect();
     let kinds = format!("Sound\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma{more}\0All files\0*.*\0\0");
     let Some(p) = attach::open_dialog(crate::window_handle(a), "A recording of one person speaking", &kinds, false).into_iter().next() else { return };
     open_file(a, p);
@@ -1249,13 +1327,16 @@ mod tests {
     #[test]
     fn the_prompt_can_be_changed() {
         let none = BTreeMap::new();
-        let n = note(Some(Backend::Breeze), false, &none);
+        let n = note(Some("breeze"), false, &none);
         assert!(n.starts_with("This is a spoken conversation") && n.contains("the way they're said. Everything you write is heard") && n.ends_with("(clears throat)."), "{n}");
-        assert!(note(Some(Backend::Drama), true, &none).starts_with("Your lines are said") && note(None, true, &none).ends_with("*stars*."));
+        assert!(note(Some("drama-3"), true, &none).starts_with("Your lines are said") && note(None, true, &none).ends_with("*stars*."));
         let own = [("talk".to_string(), " Be brief.\n".to_string()), ("breeze".to_string(), String::new())].into();
-        assert_eq!(note(Some(Backend::Breeze), false, &own), "Be brief.");
-        assert!(note(Some(Backend::Drama), false, &own).starts_with("Be brief. Where it really fits"));
-        assert_eq!(note(Some(Backend::Breeze), true, &own), usual("scene"));
+        assert_eq!(note(Some("breeze"), false, &own), "Be brief.");
+        assert!(note(Some("drama-3"), false, &own).starts_with("Be brief. Where it really fits"));
+        assert_eq!(note(Some("breeze"), true, &own), usual("scene"));
+        // a voice model's own come first
+        let own = [("drama".to_string(), "Any drama.".to_string()), ("model:drama-3".to_string(), "Use [gasp] too.".to_string())].into();
+        assert_eq!((rule("drama-3", &own), rule("drama-4", &own), rule("breeze", &own)), ("Use [gasp] too.", "Any drama.", usual("breeze")));
     }
 
     #[test]
