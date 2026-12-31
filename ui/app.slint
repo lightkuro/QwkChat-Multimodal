@@ -525,6 +525,7 @@ export global Bridge {
     in property <[image]> attachments;
     in property <bool> can-attach;
     in property <string> attach-tip;
+    in property <bool> can-drop: true;
     callback attach();
     callback remove-attachment(int);
     in property <[MediaItem]> media;
@@ -5088,7 +5089,7 @@ component PictureControls inherits VerticalLayout {
         text: root.from ? "Add another picture" : "Start from a picture…";
         icon: @image-url("icons/attach.svg");
         kind: "quiet";
-        tip: "Change a picture, or combine up to four. You can also paste or drop them here";
+        tip: Bridge.can-drop ? "Change a picture, or combine up to four. You can also paste or drop them here" : "Change a picture, or combine up to four. You can also paste them here";
         clicked => { Bridge.attach(); }
     }
     HorizontalLayout {

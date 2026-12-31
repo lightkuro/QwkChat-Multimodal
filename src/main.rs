@@ -593,7 +593,12 @@ fn main() {
             #[cfg(unix)]
             let attrs = {
                 use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
-                WindowAttributesExtWayland::with_name(WindowAttributesExtX11::with_name(attrs, "qwkchat", "qwkchat"), "qwkchat", "qwkchat")
+                let attrs = WindowAttributesExtWayland::with_name(WindowAttributesExtX11::with_name(attrs, "qwkchat", "qwkchat"), "qwkchat", "qwkchat");
+                use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+                match linux::asked_for() {
+                    Some(t) => attrs.with_activation_token(winit::window::ActivationToken::from_raw(t)),
+                    None => attrs,
+                }
             };
             #[cfg(windows)]
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -1537,6 +1542,11 @@ fn set_private_tip(a: &App) {
     a.ui.global::<Bridge>().set_private_tip(tip.into());
 }
 
+/// Files can be dropped on the window: everywhere but on Wayland.
+fn can_drop() -> bool {
+    cfg!(windows) || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|d| d.is_empty())
+}
+
 /// The message box's pictures and switches.
 fn sync_composer(a: &mut App) {
     let b = a.ui.global::<Bridge>();
@@ -1546,7 +1556,7 @@ fn sync_composer(a: &mut App) {
     b.set_can_attach(can);
     media::sync(a);
     let (sees, hears) = (choices::reads_pictures(a), choices::hears(a));
-    b.set_attach_tip(
+    let tip: &str =
         if a.session.compose == Compose::Picture {
             if can { "Start from a picture: add up to four, then say what to change" } else { "Starting from a picture needs a newer QwkTray and a ComfyUI workflow that takes pictures." }
         } else if a.session.compose == Compose::Speech {
@@ -1564,9 +1574,11 @@ fn sync_composer(a: &mut App) {
                 Kind::Strata => "This model can't read pictures: Strata runs it without a vision file. Pick a model that has one.",
                 Kind::LlamaCpp => "This model can't read pictures: llama-server was started without a vision projector (--mmproj).",
             }
-        }
-        .into(),
-    );
+        };
+    // (dropping needs the window system's help, which this app's windows don't have on Wayland)
+    let tip = if can_drop() { tip.to_string() } else { tip.replace("You can also drop files here, or paste (Ctrl+V).", "You can also paste: copy files or a picture, then Ctrl+V here.") };
+    b.set_attach_tip(tip.into());
+    b.set_can_drop(can_drop());
     b.set_search(a.session.search);
     b.set_search_state(match a.search {
         SearchState::Starting => "starting",
