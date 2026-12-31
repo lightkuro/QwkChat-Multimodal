@@ -312,6 +312,11 @@ pub fn fingerprint(dir: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().take(20).map(|b| format!("{b:02x}")).collect())
 }
 
+#[cfg(unix)]
+pub use crate::linux::CommandExt;
+#[cfg(windows)]
+pub use std::os::windows::process::CommandExt;
+
 /// What a plugin answered.
 #[derive(Default)]
 pub struct Answer {
@@ -323,7 +328,6 @@ pub struct Answer {
 
 /// Start one of a plugin's programs, without a window and with its input and output here.
 fn spawn(p: &Plugin, line: &[String]) -> Result<std::process::Child, String> {
-    use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new(resolve_program(p, &line[0]));
     cmd.args(&line[1..]).current_dir(&p.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -428,13 +432,35 @@ fn exchange(p: &Plugin, request: &SecureBuf, cancel: &AtomicBool) -> Result<Secu
     Ok(out)
 }
 
+/// A process and what it started: dropping it ends them all.
+#[cfg(unix)]
+pub struct Tree(u32);
+
+#[cfg(unix)]
+impl Tree {
+    pub fn new(child: &std::process::Child) -> Option<Tree> {
+        Some(Tree(child.id()))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        crate::linux::proc::end_tree(self.0);
+    }
+}
+
+#[cfg(windows)]
 /// A Windows job object holding a plugin's process and its children: dropping it ends them all.
 pub struct Tree(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 // SAFETY: a job handle may be used and closed from any thread, and nothing is done with a shared one.
 unsafe impl Send for Tree {}
+#[cfg(windows)]
 unsafe impl Sync for Tree {}
 
+#[cfg(windows)]
 impl Tree {
     pub fn new(child: &std::process::Child) -> Option<Tree> {
         use std::os::windows::io::AsRawHandle;
@@ -454,6 +480,7 @@ impl Tree {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Tree {
     fn drop(&mut self) {
         unsafe {
@@ -468,14 +495,19 @@ fn resolve_program(p: &Plugin, name: &str) -> PathBuf {
     if local.is_file() {
         return local;
     }
-    // (Windows only looks for .exe files by itself, and npx and the like are scripts)
-    let script = || {
-        let path = std::env::var_os("PATH")?;
-        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        let at = |ext: &str| dirs.iter().map(|d| d.join(format!("{name}{ext}"))).find(|f| f.is_file());
-        if Path::new(name).extension().is_some() || at(".exe").is_some() { None } else { at(".cmd").or_else(|| at(".bat")) }
-    };
-    script().unwrap_or_else(|| PathBuf::from(name))
+    #[cfg(unix)]
+    return PathBuf::from(name);
+    #[cfg(windows)]
+    {
+        // (Windows only looks for .exe files by itself, and npx and the like are scripts)
+        let script = || {
+            let path = std::env::var_os("PATH")?;
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            let at = |ext: &str| dirs.iter().map(|d| d.join(format!("{name}{ext}"))).find(|f| f.is_file());
+            if Path::new(name).extension().is_some() || at(".exe").is_some() { None } else { at(".cmd").or_else(|| at(".bat")) }
+        };
+        script().unwrap_or_else(|| PathBuf::from(name))
+    }
 }
 
 pub fn parse_answer(bytes: &[u8]) -> Result<Answer, String> {
@@ -543,8 +575,8 @@ mod tests {
         std::fs::write(root.join("clip.m4a"), "x").unwrap();
         let sound = |t: &str| sound_in(t.as_bytes(), &root);
         assert_eq!(sound(r#"{"sound":"clip.m4a","name":" A title "}"#).unwrap(), (root.join("clip.m4a"), "A title".to_string()));
-        assert_eq!(sound(r#"{"sound":"C:\\Windows\\clip.m4a"}"#).unwrap().0, root.join("clip.m4a"));
-        assert!(sound(r#"{"sound":"..\\x\\none.m4a"}"#).is_err() && sound(r#"{"sound":".."}"#).is_err() && sound(r#"{"error":"no such video"}"#).unwrap_err() == "no such video");
+        assert_eq!(sound(if cfg!(windows) { r#"{"sound":"C:\\Windows\\clip.m4a"}"# } else { r#"{"sound":"/etc/clip.m4a"}"# }).unwrap().0, root.join("clip.m4a"));
+        assert!(sound(r#"{"sound":"../x/none.m4a"}"#).is_err() && sound(r#"{"sound":".."}"#).is_err() && sound(r#"{"error":"no such video"}"#).unwrap_err() == "no such video");
         assert!(t.agent.as_ref().is_some_and(|g| g.0 == "Helper") && t.sees().contains("tools"));
         assert!(ps.iter().filter(|p| p.id == "t2" || p.id == "t3").all(|p| p.error.is_some()));
         let wc = ps.iter().find(|p| p.id == "wc").unwrap();
@@ -575,13 +607,15 @@ mod tests {
         let d = tmp("run");
         let mut p = parse(&d);
         p.error = None;
-        std::fs::write(d.join("answer.cmd"), "@echo {\"text\":\"done\"}\r\n").unwrap();
-        std::fs::write(d.join("slow.cmd"), "@ping -n 30 127.0.0.1 >nul\r\n").unwrap();
-        p.run = vec!["cmd".into(), "/c".into(), ".\\answer.cmd".into()];
+        // (on Linux, sh does)
+        std::fs::write(d.join("answer.cmd"), if cfg!(windows) { "@echo {\"text\":\"done\"}\r\n" } else { "echo '{\"text\":\"done\"}'\n" }).unwrap();
+        std::fs::write(d.join("slow.cmd"), if cfg!(windows) { "@ping -n 30 127.0.0.1 >nul\r\n" } else { "sleep 30\n" }).unwrap();
+        let script = |name: &str| if cfg!(windows) { vec!["cmd".into(), "/c".into(), format!(".\\{name}")] } else { vec!["sh".into(), name.to_string()] };
+        p.run = script("answer.cmd");
         let cancel = Arc::new(AtomicBool::new(false));
         let a = run(&p, &SecureBuf::new(), &cancel).unwrap();
         assert_eq!(a.text.as_str(), "done");
-        p.run = vec!["cmd".into(), "/c".into(), ".\\slow.cmd".into()];
+        p.run = script("slow.cmd");
         p.timeout = Duration::from_secs(1);
         let t = Instant::now();
         assert!(run(&p, &SecureBuf::new(), &cancel).err().unwrap().contains("took over"));

@@ -165,6 +165,7 @@ pub fn set_color(a: &mut App, id: &str) {
 
 /// Fonts to pick: the family, what's said about it, its file in Windows ("": it's in the app), and if it's for code too
 /// (or only for code).
+#[cfg(windows)]
 const FONTS: [(&str, &str, &str, bool, bool); 9] = [
     ("Paper Mono", "even-width, by Paper", "", true, true),
     ("Bahnschrift", "narrow and technical", "bahnschrift.ttf", true, false),
@@ -177,6 +178,54 @@ const FONTS: [(&str, &str, &str, bool, bool); 9] = [
     ("Lucida Console", "small and wide", "lucon.ttf", false, true),
 ];
 
+/// On Linux: those most distributions have or offer, by the family's name.
+#[cfg(unix)]
+const FONTS: [(&str, &str, &str, bool, bool); 12] = [
+    ("Paper Mono", "even-width, by Paper", "", true, true),
+    ("Adwaita Sans", "GNOME's", "Adwaita Sans", true, false),
+    ("Ubuntu Sans", "Ubuntu's", "Ubuntu Sans", true, false),
+    ("Ubuntu", "Ubuntu's, before", "Ubuntu", true, false),
+    ("Cantarell", "GNOME's, before", "Cantarell", true, false),
+    ("Noto Sans", "plain, for every script", "Noto Sans", true, false),
+    ("DejaVu Sans", "wide, easy to read", "DejaVu Sans", true, false),
+    ("DejaVu Serif", "a book face", "DejaVu Serif", true, false),
+    ("Adwaita Mono", "GNOME's", "Adwaita Mono", true, true),
+    ("Ubuntu Sans Mono", "Ubuntu's", "Ubuntu Sans Mono", true, true),
+    ("JetBrains Mono", "with joined symbols", "JetBrains Mono", false, true),
+    ("Fira Code", "with joined symbols", "Fira Code", false, true),
+];
+
+/// The usual fonts: for text and for code.
+#[cfg(windows)]
+fn usual() -> (&'static str, &'static str) {
+    ("Segoe UI Variable Text", "Consolas")
+}
+
+/// The first there is of what desktops use themselves ("": whatever fontconfig says).
+#[cfg(unix)]
+fn usual() -> (&'static str, &'static str) {
+    static U: std::sync::OnceLock<(&str, &str)> = std::sync::OnceLock::new();
+    *U.get_or_init(|| {
+        let first = |l: &[&'static str]| l.iter().find(|f| families().iter().any(|x| x == *f)).copied();
+        (first(&["Adwaita Sans", "Ubuntu Sans", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans"]).unwrap_or(""), first(&["Adwaita Mono", "Ubuntu Sans Mono", "Ubuntu Mono", "Noto Sans Mono", "DejaVu Sans Mono"]).unwrap_or("Paper Mono"))
+    })
+}
+
+#[cfg(unix)]
+fn families() -> &'static [String] {
+    static F: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    F.get_or_init(crate::linux::font_families)
+}
+
+#[cfg(unix)]
+fn fonts(code: bool) -> Vec<crate::PickItem> {
+    let u = if code { usual().1 } else { usual().0 };
+    let first = crate::PickItem { id: "".into(), name: if u.is_empty() { "System font" } else { u }.into(), note: "the usual one".into() };
+    let more = FONTS.iter().filter(|f| if code { f.4 } else { f.3 } && f.0 != u && (f.2.is_empty() || families().iter().any(|x| x == f.2)));
+    std::iter::once(first).chain(more.map(|f| crate::PickItem { id: f.0.into(), name: f.0.into(), note: f.1.into() })).collect()
+}
+
+#[cfg(windows)]
 fn fonts(code: bool) -> Vec<crate::PickItem> {
     let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
     let usual = crate::PickItem { id: "".into(), name: if code { "Consolas" } else { "Segoe UI" }.into(), note: "the usual one".into() };
@@ -190,8 +239,8 @@ pub fn sync_fonts(a: &App) {
     let (text, code) = (fonts(false), fonts(true));
     let known = |l: &[crate::PickItem], f: &str| if l.iter().any(|i| i.id == f) { f.to_string() } else { String::new() };
     let (font, mono) = (known(&text, &a.settings.font), known(&code, &a.settings.mono));
-    g.set_font(if font.is_empty() { "Segoe UI Variable Text" } else { &font }.into());
-    g.set_mono(if mono.is_empty() { "Consolas" } else { &mono }.into());
+    g.set_font(if font.is_empty() { usual().0 } else { &font }.into());
+    g.set_mono(if mono.is_empty() { usual().1 } else { &mono }.into());
     b.set_font(font.into());
     b.set_mono_font(mono.into());
     b.set_fonts(slint::ModelRc::new(slint::VecModel::from(text)));
@@ -207,9 +256,15 @@ pub fn set_font(a: &mut App, code: bool, id: &str) {
 /// The window came to the front, or went behind: the scenes on empty pages move only in front, and never when Windows'
 /// animation effects are off.
 pub fn front(a: &App, front: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
-    let mut on: i32 = 1;
-    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+    #[cfg(unix)]
+    let on = crate::linux::desktop::animations() as i32;
+    #[cfg(windows)]
+    let on = {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+        on
+    };
     a.ui.global::<Bridge>().set_lively(front && on != 0);
 }
 
@@ -242,6 +297,7 @@ pub fn icon_items() -> Vec<crate::IconItem> {
 
 /// Show the chosen icon: on the window and the taskbar, in the header, and on the phone page.
 pub fn apply_icon(a: &App) {
+    #[cfg(windows)]
     use slint::winit_030::winit::platform::windows::WindowExtWindows;
     let files = icon_files(&a.settings.icon);
     let icon = |b: &[u8]| {
@@ -256,6 +312,7 @@ pub fn apply_icon(a: &App) {
     b.set_app_icons(slint::ModelRc::new(slint::VecModel::from(icon_items())));
     a.ui.window().with_winit_window(|w| {
         w.set_window_icon(icon(files[0]));
+        #[cfg(windows)]
         w.set_taskbar_icon(icon(files[1]));
     });
     crate::remote::set_icon(files[2]);

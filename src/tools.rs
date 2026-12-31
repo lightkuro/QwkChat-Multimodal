@@ -370,7 +370,7 @@ impl Offer {
             add(INFO, "Look up facts about yourself and this chat: your model's name, how much of your context is used and left, the agent, voice and image models, and what is turned on. Use it when the user asks about any of these.", json!({}), "");
         }
         if self.run {
-            let (langs, place) = if self.run_pc { (json!(["python", "powershell", "cmd"]), "on the user's Windows PC, in an empty folder") } else { (json!(["python", "shell"]), "in a throwaway Linux container without the user's files") };
+            let (langs, place) = if self.run_pc && cfg!(unix) { (json!(["python", "shell"]), "on the user's Linux PC (shell is bash), in an empty folder") } else if self.run_pc { (json!(["python", "powershell", "cmd"]), "on the user's Windows PC, in an empty folder") } else { (json!(["python", "shell"]), "in a throwaway Linux container without the user's files") };
             add(RUN, &format!("Run a short program {place}, and get what it prints. Use it to work something out, check code, or process data. Print the results. Each run starts from nothing. It can't ask for input."),
                 json!({"language": {"type": "string", "enum": langs}, "code": {"type": "string", "description": "the whole program"}}), "code");
         }

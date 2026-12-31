@@ -347,7 +347,11 @@ pub fn clock_at(now: i64, offset: i64, date: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[cfg(unix)]
+use crate::linux::utc_offset as offset;
+
 /// This PC's time zone, in minutes from UTC.
+#[cfg(windows)]
 fn offset() -> i64 {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut z: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };

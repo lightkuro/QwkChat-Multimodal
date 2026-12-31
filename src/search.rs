@@ -17,7 +17,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
+use crate::plugins::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -390,7 +390,7 @@ fn docker(args: &[&str], timeout_note: &str) -> Result<String, String> {
 
 pub fn docker_running() -> Result<(), String> {
     let _ = std::fs::create_dir_all(stack_dir());
-    docker(&["info", "--format", "{{.ServerVersion}}"], "").map(|_| ()).map_err(|_| "Docker Desktop isn't running. Start it, then turn search on again.".to_string())
+    docker(&["info", "--format", "{{.ServerVersion}}"], "").map(|_| ()).map_err(|_| "Docker isn't running. Start it, then turn search on again.".to_string())
 }
 
 fn secret() -> String {
@@ -469,6 +469,10 @@ fn compose(s: &Settings) -> Value {
         "cap_add": ["CHOWN", "SETGID", "SETUID"],
         "logging": quiet,
     });
+    // (Docker Desktop has this name for the PC by itself; Docker on Linux has to be told)
+    if cfg!(unix) && s.route == Route::Proxy {
+        searxng["extra_hosts"] = json!(["host.docker.internal:host-gateway"]);
+    }
     let mut services = serde_json::Map::new();
     match s.route {
         Route::Vpn => {
@@ -522,6 +526,11 @@ fn write_stack(s: &Settings) -> Result<(), String> {
     std::fs::write(dir.join("compose.yml"), pretty(&compose(s))).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("tor").join("Dockerfile"), TOR_DOCKERFILE).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("tor").join("torrc"), TORRC).map_err(|e| e.to_string())?;
+    // (this app's files are for this user only, and the containers run as others: these are for them. The folder above stays closed)
+    #[cfg(unix)]
+    for f in ["settings.yml", "reader.py", "tor/torrc"] {
+        std::fs::set_permissions(dir.join(f), std::os::unix::fs::PermissionsExt::from_mode(0o644)).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

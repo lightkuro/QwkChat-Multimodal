@@ -222,6 +222,10 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
     }
 }
 
+#[cfg(unix)]
+pub use crate::linux::desktop::{dark as system_dark, open_url};
+
+#[cfg(windows)]
 /// The taskbar's theme (Settings › Personalization › Colors), as QwkTray reads it.
 pub fn system_dark() -> bool {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -237,6 +241,7 @@ pub fn system_dark() -> bool {
     rc == ERROR_SUCCESS && val == 0
 }
 
+#[cfg(windows)]
 /// Open a link the user confirmed, in the default browser / mail app.
 pub fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;

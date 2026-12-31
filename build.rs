@@ -4,6 +4,9 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/menus/menu.slint");
     slint_build::compile_with_config("ui/app.slint", slint_build::CompilerConfiguration::new().with_include_paths(vec![menus])).expect("Slint build failed");
 
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return; // Linux has the icon and the name in the desktop file (linux/)
+    }
     // Exe icon (resource id 1, also used for the window), version info, and a manifest for sharp rendering at any scale.
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app.ico")

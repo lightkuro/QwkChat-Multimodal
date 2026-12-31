@@ -22,6 +22,7 @@ mod addons;
 mod agents;
 mod api;
 mod attach;
+#[cfg_attr(unix, path = "linux/audio.rs")]
 mod audio;
 mod calc;
 mod cert;
@@ -37,6 +38,8 @@ mod folders;
 mod friends;
 mod guests;
 mod hearing;
+#[cfg(unix)]
+mod linux;
 mod look;
 mod markdown;
 mod math;
@@ -44,6 +47,7 @@ mod mcp;
 mod media;
 mod pages;
 mod preload;
+#[cfg_attr(unix, path = "linux/platform.rs")]
 mod platform;
 mod plugins;
 mod profiles;
@@ -67,6 +71,7 @@ mod tools;
 mod ui;
 mod vault;
 #[cfg(feature = "video")]
+#[cfg_attr(unix, path = "linux/video.rs")]
 mod video;
 #[cfg(not(feature = "video"))]
 #[path = "no_video.rs"]
@@ -77,6 +82,9 @@ mod phone;
 mod shapes;
 mod workflows;
 
+/// What opens the chats without a password.
+const LOGIN: &str = if cfg!(windows) { "Windows login" } else { "desktop login" };
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -84,7 +92,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::winit_030::{WinitWindowAccessor, winit};
+#[cfg(windows)]
+use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use zeroize::Zeroize;
 
@@ -549,6 +559,8 @@ impl i_slint_backend_winit::CustomApplicationHandler for Drops {
 }
 
 fn main() {
+    #[cfg(unix)]
+    linux::begin();
     // a panic ends the app, with nothing left running half-way (as `panic = "abort"` did), except in `guarded`
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -577,11 +589,19 @@ fn main() {
     let backend = i_slint_backend_winit::Backend::builder()
         .with_renderer_name("software")
         .with_window_attributes_hook(move |attrs| {
+            // (the window's icon and its place in the dock come from the desktop file of this name)
+            #[cfg(unix)]
+            let attrs = {
+                use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+                WindowAttributesExtWayland::with_name(WindowAttributesExtX11::with_name(attrs, "qwkchat", "qwkchat"), "qwkchat", "qwkchat")
+            };
+            #[cfg(windows)]
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            #[cfg(windows)]
             let icon = |px| winit::window::Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+            #[cfg(windows)]
+            let attrs = attrs.with_window_icon(icon(32)).with_taskbar_icon(icon(48));
             attrs
-                .with_window_icon(icon(32))
-                .with_taskbar_icon(icon(48))
                 .with_theme(Some(if dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }))
         })
         .with_custom_application_handler(Box::new(Drops))
@@ -649,6 +669,7 @@ fn build(seat: u32, ui: ChatWindow, mode: Mode, settings: Settings) -> App {
     ui.global::<Bridge>().set_messages(ModelRc::from(rows.clone()));
     ui.global::<Bridge>().set_saved_mode(mode == Mode::Saved);
     ui.global::<Theme>().set_temporary(mode != Mode::Saved);
+    ui.global::<Bridge>().set_linux(cfg!(unix));
     wire(&ui);
     shapes::install(&ui);
 
@@ -966,13 +987,12 @@ fn wire(ui: &ChatWindow) {
     });
     b.on_pick_wireguard(|| {
         app(|a| {
-            let owner = window_handle(a);
-            if let Some(p) = attach::open_dialog(owner, "Your VPN's WireGuard file", "WireGuard config\0*.conf\0All files\0*.*\0\0", false).into_iter().next() {
-                a.settings.wireguard = p.display().to_string();
+            attach::ask(a, "Your VPN's WireGuard file", "WireGuard config\0*.conf\0All files\0*.*\0\0", false, |a, files| {
+                a.settings.wireguard = files[0].display().to_string();
                 let _ = a.settings.save();
                 sync_settings(a);
                 restart_search_if_on(a);
-            }
+            });
         })
     });
     b.on_set_remote(|on| app(|a| set_remote(a, on)));
@@ -1245,7 +1265,7 @@ fn wire(ui: &ChatWindow) {
     });
     b.on_copy_firewall(|| {
         let ok = secure::copy_private(&firewall_command());
-        app(|a| flash(a, if ok { "Copied: run it in PowerShell as administrator" } else { "Couldn't copy" }));
+        app(|a| flash(a, if ok { if cfg!(windows) { "Copied: run it in PowerShell as administrator" } else { "Copied: run it in a terminal" } } else { "Couldn't copy" }));
     });
     b.on_leave_agent(|| app(choices::leave_agent));
     b.on_folder_agents(|id| app(|a| choices::folder_agents(a, &id)));
@@ -1287,6 +1307,7 @@ fn wire(ui: &ChatWindow) {
     });
 }
 
+#[cfg(windows)]
 fn window_handle(a: &App) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     a.ui.window()
@@ -1460,7 +1481,7 @@ fn flash(a: &mut App, text: &str) {
 }
 
 fn copied(a: &mut App, ok: bool) {
-    flash(a, if ok { "Copied · kept out of clipboard history, and cleared from the clipboard when this chat closes" } else { "Couldn't copy" });
+    flash(a, if ok { if cfg!(windows) { "Copied · kept out of clipboard history, and cleared from the clipboard when this chat closes" } else { "Copied · marked as private, and cleared from the clipboard when this chat closes" } } else { "Couldn't copy" });
 }
 
 fn set_thinking(a: &mut App, label: &str) {
@@ -1504,7 +1525,7 @@ fn set_private_tip(a: &App) {
             let memory = if secure::all_locked() {
                 "kept only in this window's memory, out of the pagefile"
             } else {
-                "kept only in this window's memory (Windows wouldn't keep all of it out of the pagefile)"
+                "kept only in this window's memory (the system wouldn't keep all of it out of its swap file)"
             };
             format!("Nothing is written to disk.\nThis chat is {memory}.\nClearing or closing it wipes it, and unloads the models it used, caches too.")
         }
@@ -2475,10 +2496,7 @@ fn pick_pictures(a: &mut App) {
     let (sees, hears) = if a.session.compose == Compose::Chat { media::takes(a) } else { (true, false) };
     let video = sees && media::video_on(a);
     let media = if video || hears { media::patterns(video) } else { String::new() };
-    let paths = attach::pick_files(window_handle(a), &media);
-    if !paths.is_empty() {
-        attach_paths(a, paths);
-    }
+    attach::pick_files(a, &media, attach_paths);
 }
 
 /// Read and prepare pictures on a thread, then add them to the message box.
@@ -2851,14 +2869,14 @@ fn open_vault(a: &mut App) {
         Some(Protection::Windows | Protection::None) => match Vault::unlock(&dir, None) {
             Ok(v) => opened(a, v),
             Err(e) => {
-                b.set_unlock_hint(if Vault::protection_in(&dir) == Some(Protection::None) { "Saved chats couldn't be opened." } else { if Vault::has_password(&dir) { "Windows couldn't open them here. The password does." } else { "Saved chats are locked to a Windows account." } }.into());
+                b.set_unlock_hint(if Vault::protection_in(&dir) == Some(Protection::None) { "Saved chats couldn't be opened." } else { if Vault::has_password(&dir) { if cfg!(windows) { "Windows couldn't open them here. The password does." } else { "The keyring couldn't open them here. The password does." } } else { "Saved chats are locked to a Windows account." } }.into());
                 b.set_unlock_error(e.to_string().into());
                 screen(a, "unlock");
             }
         },
         Some(p) => {
             b.set_unlock_hint(match p {
-                Protection::Both => "Protected by your passphrase and your Windows account.",
+                Protection::Both => if cfg!(windows) { "Protected by your passphrase and your Windows account." } else { "Protected by your passphrase and your keyring." },
                 _ => "Protected by your passphrase.",
             }.into());
             b.set_unlock_error("".into());
@@ -3186,7 +3204,7 @@ fn lock(a: &mut App) {
     if Vault::protection_in(&vault::vault_dir()) == Some(Protection::Windows) {
         // locked by hand: it opens again with the password, or a click for the Windows login
         let b = a.ui.global::<Bridge>();
-        b.set_unlock_hint("Type the password, or open them with your Windows login.".into());
+        b.set_unlock_hint(format!("Type the password, or open them with your {LOGIN}.").into());
         b.set_unlock_error("".into());
         b.set_unlock_windows(true);
         screen(a, "unlock");
@@ -3200,14 +3218,14 @@ fn lock(a: &mut App) {
 fn open_saved() {
     if !platform::focus_saved_window() {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
+            let _ = server::start_program(&exe, &[]);
         }
     }
 }
 
 fn new_temporary() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--temporary").spawn();
+        let _ = server::start_program(&exe, &["--temporary"]);
     }
 }
 
@@ -3366,7 +3384,7 @@ fn set_engine(a: &mut App, e: Engine) {
 
 fn engine_note(e: Engine) -> &'static str {
     match e {
-        Engine::Docker => "Your own SearXNG, which asks many search engines.\nThe most private. Needs Docker Desktop.\nPages are read inside the container.",
+        Engine::Docker => "Your own SearXNG, which asks many search engines.\nThe most private. Needs Docker.\nPages are read inside the container.",
         Engine::Own => "A SearXNG you run on another PC or server.\nIts settings must allow JSON.\nPages are read by this app.",
         Engine::Key => "Exa, Tavily or Brave Search, with your own key.\nReliable, but searches are tied to your account there.\nPages are read by this app.",
         Engine::BuiltIn => "Nothing to install and no key.\nAsks Exa, then DuckDuckGo. They may limit how often.\nPages are read by this app.",
@@ -3393,6 +3411,17 @@ fn set_route(a: &mut App, r: Route) {
 }
 
 /// The one-time command that lets devices on the home network in (it needs an administrator, so the user runs it).
+/// For the firewall that's here: Ubuntu's, or the one of Fedora and others.
+#[cfg(unix)]
+fn firewall_command() -> String {
+    let port = Settings::load().remote_port;
+    if linux::on_path("firewall-cmd").is_some() {
+        return format!("sudo firewall-cmd --permanent --add-port={port}/tcp && sudo firewall-cmd --reload");
+    }
+    format!("for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do sudo ufw allow proto tcp from $net to any port {port}; done")
+}
+
+#[cfg(windows)]
 fn firewall_command() -> String {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
     format!("New-NetFirewallRule -DisplayName 'QwkChat on the home network' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {} -RemoteAddress LocalSubnet -Profile Private -Program '{exe}'", Settings::load().remote_port)
@@ -3728,7 +3757,7 @@ fn set_spare(a: &mut App, p1: &str, p2: &str) {
         Ok(()) => {
             b.set_can_lock(!off);
             b.set_spare_done(b.get_spare_done() + 1);
-            flash(a, if off { "The password is gone: only your Windows login opens the chats" } else { "Your Windows login or the password now opens the chats" });
+            flash(a, &if off { format!("The password is gone: only your {LOGIN} opens the chats") } else { format!("Your {LOGIN} or the password now opens the chats") });
         }
         Err(e) => b.set_spare_error(e.to_string().into()),
     }
@@ -4352,7 +4381,7 @@ mod snapshot {
             "unlock" => {
                 b.set_saved_mode(true);
                 b.set_screen("unlock".into());
-                b.set_unlock_hint("Protected by your passphrase and your Windows account.".into());
+                b.set_unlock_hint(if cfg!(windows) { "Protected by your passphrase and your Windows account." } else { "Protected by your passphrase and your keyring." }.into());
                 b.set_unlock_error("That passphrase is wrong.".into());
             }
             "settings" | "settings-vpn-light" => {
@@ -4365,7 +4394,7 @@ mod snapshot {
                 b.set_remote_url("http://my-pc.example.ts.net:8765/".into());
                 b.set_remote_code("418 302".into());
                 b.set_remote_own(true);
-                b.set_protection_text("Saved chats are encrypted with your passphrase and locked to your Windows account on this PC.".into());
+                b.set_protection_text(if cfg!(windows) { "Saved chats are encrypted with your passphrase and locked to your Windows account on this PC." } else { "Saved chats are encrypted with your passphrase and locked to your keyring on this PC." }.into());
             }
             "settings-own" => {
                 b.set_settings_open(true);
@@ -4772,7 +4801,7 @@ mod snapshot {
                 b.set_saved_mode(true);
                 b.set_encrypted(true);
                 b.set_can_spare(true);
-                b.set_protection_text("Saved chats are encrypted with your Windows login.".into());
+                b.set_protection_text(format!("Saved chats are encrypted with your {LOGIN}.").into());
             }
             "settings-icons" => {
                 b.set_settings_open(true);
@@ -4783,7 +4812,7 @@ mod snapshot {
             "unlock-either" => {
                 b.set_screen("unlock".into());
                 b.set_unlock_windows(true);
-                b.set_unlock_hint("Type the password, or open them with your Windows login.".into());
+                b.set_unlock_hint(format!("Type the password, or open them with your {LOGIN}.").into());
             }
             "made-tools" | "made-tools-light" => {
                 b.set_create(true);
@@ -4903,7 +4932,7 @@ mod snapshot {
                 if e != Engine::Docker {
                     b.set_route_options(ModelRc::new(VecModel::from(vec!["Direct".into(), "Proxy".into()])));
                 }
-                b.set_search_status("Using built-in search for now. Docker Desktop isn't running.".into());
+                b.set_search_status("Using built-in search for now. Docker isn't running.".into());
             }
             "settings-remote" => {
                 b.set_settings_open(true);

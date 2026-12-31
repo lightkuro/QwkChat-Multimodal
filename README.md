@@ -55,7 +55,7 @@ The sun or moon at the top switches between light and dark, or it can follow Win
 
 ## What you need
 
-- Windows. It's made on Windows 11.
+- Windows (it's made on Windows 11), or [Linux](https://github.com/lightkuro/QwkTray-Model-Manager/blob/main/docs/linux.md) with GNOME or another desktop.
 - **QwkTray**, with at least one model set up. QwkChat doesn't run models itself. Without QwkTray it opens, and you can read your saved chats, but there's nothing to answer you.
 - For the most private web search and for running code in a container: [Docker Desktop](https://www.docker.com/products/docker-desktop/). The rest works without it. Without Docker, web search asks Exa and DuckDuckGo from the app itself.
 
@@ -63,7 +63,7 @@ What a chat can do depends on the model: reading pictures, listening to sound an
 
 ## Set it up
 
-The easy way: [QwkTray's installer](https://github.com/lightkuro/QwkTray-Model-Manager/releases/latest) sets up both.
+The easy way: [QwkTray's installer](https://github.com/lightkuro/QwkTray-Model-Manager/releases/latest) sets up both. The Linux packages there have both too.
 
 By hand:
 
@@ -77,7 +77,7 @@ To update, click **Settings › Display › Check for updates**. QwkTray looks f
 
 ## Build it
 
-You need a recent stable [Rust](https://rustup.rs) with the Microsoft C++ build tools.
+On Linux: [how to build it](https://github.com/lightkuro/QwkTray-Model-Manager/blob/main/docs/linux.md#build-it). On Windows, you need a recent stable [Rust](https://rustup.rs) with the Microsoft C++ build tools.
 
 ```powershell
 cargo build --release
@@ -91,7 +91,7 @@ The program isn't code-signed, so Windows SmartScreen may warn you about a copy 
 ## Privacy and safety
 
 - **Your chats go to the model on your PC,** not to a cloud service. QwkChat has no account and sends no usage data.
-- **Saved chats are plain files unless you turn encryption on.** Until then, any program running as you, and anyone who can copy the files, can read them. Turn it on in Settings › Security, with your Windows login, a passphrase or both. With the Windows login alone, programs running as you can still open them. There's no way to recover a forgotten passphrase. If turning encryption off is interrupted, the chats go back to being encrypted.
+- **Saved chats are plain files unless you turn encryption on.** Until then, any program running as you, and anyone who can copy the files, can read them. Turn it on in Settings › Security, with your Windows login, a passphrase or both. With the Windows login alone, programs running as you can still open them. On Linux it's your desktop login: the key is in your keyring (GNOME Keyring, KWallet). There's no way to recover a forgotten passphrase. If turning encryption off is interrupted, the chats go back to being encrypted.
 - **What encryption doesn't cover.** File sizes and dates stay visible, and which folders have agents or voices of their own. An edited file is refused, but putting back an older copy of a file isn't noticed. Changing the password keeps the same key, so an old copy of `vault.json` still opens with the old password.
 - **Deleting is best effort.** Files are overwritten before they're deleted, and so are the plain ones when you turn encryption on. SSDs and backups can still hold copies, and so can parts of the disk where a chat was saved earlier.
 - **A temporary chat is kept in memory only.** Windows, drivers or a crash report can still hold traces the app can't wipe, and if Windows ends the app by force, its model stays loaded until it's unloaded another way.
@@ -101,12 +101,12 @@ The program isn't code-signed, so Windows SmartScreen may warn you about a copy 
 - **Inviting friends online is off until you turn it on** (Settings › Remote access › Guests). It opens a public address through Tailscale Funnel, on a port of its own. Only someone with the invite link gets in, and only to a guest chat: that address has no way to sign in as you, see your chats or change settings. It closes after the time you pick and when QwkChat closes. Friends use your PC's models, and the replies are made on your PC, so send the link only to people you trust.
 - **Plugins, and code run on "This PC", can do anything you can.** Both are off by default. Only use what you trust.
 
-QwkChat keeps its chats and settings in `%LOCALAPPDATA%\QwkChat`.
+QwkChat keeps its chats and settings in `%LOCALAPPDATA%\QwkChat`, on Linux in `~/.local/share/qwkchat`.
 
 ## License
 
 Copyright 2026 Lightkuro
 
-[GPL-3.0](LICENSE). The interface is built with [Slint](https://slint.dev). The other software in it is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The [Paper Mono](https://github.com/paper-design/paper-mono) font comes with it, under the [SIL Open Font License](assets/fonts/PaperMono-OFL.txt).
+[GPL-3.0](LICENSE). The interface is built with [Slint](https://slint.dev). The other software in it is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), and for Linux in [THIRD-PARTY-NOTICES-LINUX.txt](THIRD-PARTY-NOTICES-LINUX.txt). The [Paper Mono](https://github.com/paper-design/paper-mono) font comes with it, under the [SIL Open Font License](assets/fonts/PaperMono-OFL.txt).
 
 QwkChat is an independent project, not affiliated with or endorsed by Alibaba or the Qwen team.

@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::windows::process::CommandExt;
+use crate::plugins::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,7 +77,7 @@ pub fn ready(how: &How) -> Result<(), String> {
         return Ok(());
     }
     if !docker(&["version", "--format", "{{.Server.Version}}"])?.status.success() {
-        return Err("Docker Desktop isn't running. Start it, or let code run on this PC (Settings › Extensions › Run code).".into());
+        return Err("Docker isn't running. Start it, or let code run on this PC (Settings › Extensions › Run code).".into());
     }
     if !docker(&["image", "inspect", &how.image])?.status.success() {
         return Err(format!("The container image {} isn't on this PC yet. Settings › Extensions › Run code has a button that gets it.", how.image));
@@ -127,7 +127,7 @@ fn on_pc(how: &How, lang: &str, code: &str, cancel: &AtomicBool) -> Result<Ran, 
     let dir = std::env::temp_dir().join(format!("qwkchat-run-{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (file, program): (&str, &[&str]) = match lang {
-        "python" => ("main.py", &["python", "-u"]),
+        "python" => ("main.py", if cfg!(windows) { &["python", "-u"] } else { &["python3", "-u"] }),
         "powershell" => ("main.ps1", &["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]),
         "cmd" => ("main.bat", &["cmd", "/d", "/c"]),
         "shell" => ("main.sh", &["bash"]),
@@ -273,6 +273,22 @@ fn serve(mut c: TcpStream, port: u16, page: &Mutex<(String, SecureText, bool)>) 
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn runs_and_stops_on_this_pc() {
+        let how = How { on_pc: true, image: String::new(), net: false, secs: 20 };
+        let no = AtomicBool::new(false);
+        let r = run(&how, "shell", "echo a$((1+1)) ü; exit 3", &no).unwrap();
+        assert!(r.out.starts_with("a2 ü") && r.code == Some(3), "{r:?}");
+        assert_eq!(run(&how, "python", "print(6 * 7)", &no).unwrap().out.trim(), "42");
+        // what it leaves in the background ends with it, and stopping doesn't wait
+        let r = run(&How { secs: 5, ..how.clone() }, "shell", "sleep 61 & sleep 62", &AtomicBool::new(true)).unwrap();
+        assert!(r.code.is_none() && r.secs < 4.0);
+        assert!(run(&how, "python", "  ", &no).is_err());
+        assert_eq!(fenced("a ``` b"), "````text\na ``` b\n````");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn runs_and_stops_on_this_pc() {
         let how = How { on_pc: true, image: String::new(), net: false, secs: 20 };

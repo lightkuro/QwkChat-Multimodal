@@ -21,7 +21,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::os::windows::process::CommandExt;
+use crate::plugins::CommandExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -343,7 +343,7 @@ pub struct Tailnet {
 }
 
 pub fn tailscale_exe() -> String {
-    let installed = r"C:\Program Files\Tailscale\tailscale.exe";
+    let installed = if cfg!(windows) { r"C:\Program Files\Tailscale\tailscale.exe" } else { "/usr/bin/tailscale" };
     if std::path::Path::new(installed).is_file() { installed.into() } else { "tailscale".into() }
 }
 
@@ -912,7 +912,7 @@ fn token_of(cookie: &str) -> Option<&str> {
 pub fn file(path: &str, base: &str) -> Option<(&'static str, std::borrow::Cow<'static, [u8]>)> {
     Some(match path {
         "/" => ("text/html; charset=utf-8", PAGE.replace("%BASE%", base).into_bytes().into()),
-        "/app.js" => ("text/javascript; charset=utf-8", SCRIPT.as_bytes().into()),
+        "/app.js" => ("text/javascript; charset=utf-8", script().as_bytes().into()),
         "/app.css" => ("text/css; charset=utf-8", STYLE.as_bytes().into()),
         "/app.webmanifest" => ("application/manifest+json", MANIFEST.as_bytes().into()),
         "/icon.png" => ("image/png", (*ICON.lock().unwrap()).into()),
@@ -1382,6 +1382,12 @@ pub fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 const PAGE: &str = include_str!("page/index.html");
 const STYLE: &str = include_str!("page/app.css");
 const SCRIPT: &str = include_str!("page/app.js");
+
+/// The page's script, in this system's words.
+fn script() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if cfg!(windows) { SCRIPT } else { S.get_or_init(|| SCRIPT.replace("Windows login", "desktop login")) }
+}
 /// So it can be put on a phone's home screen.
 const MANIFEST: &str = include_str!("page/app.webmanifest");
 static ICON: Mutex<&[u8]> = Mutex::new(include_bytes!("../assets/icon-192.png"));

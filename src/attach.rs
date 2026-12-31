@@ -174,21 +174,59 @@ pub fn base64_into(bytes: &[u8], out: &mut SecureBuf) {
     out.advance(written);
 }
 
+// ---- asking for files ------------------------------------------------------------------------------------------
+
+/// Ask for a file (or several), then do `done` with what was chosen; nothing when it was cancelled. `filter`:
+/// name\0pattern\0…\0\0. On Windows the dialog is over when this returns; on Linux it goes on beside the window.
+pub fn ask(a: &mut crate::App, title: &str, filter: &str, multi: bool, done: impl FnOnce(&mut crate::App, Vec<PathBuf>) + Send + 'static) {
+    #[cfg(unix)]
+    {
+        let _ = a;
+        crate::linux::desktop::ask(title, filter, multi, done);
+    }
+    #[cfg(windows)]
+    {
+        let files = open_dialog(crate::window_handle(a), title, filter, multi);
+        if !files.is_empty() {
+            done(a, files);
+        }
+    }
+}
+
+/// Ask where to save a picture or sound, and write it there.
+pub fn save(a: &mut crate::App, mime: &str, data: &SecureBuf, done: impl FnOnce(&mut crate::App, PathBuf, std::io::Result<()>) + Send + 'static) {
+    #[cfg(unix)]
+    {
+        let _ = a;
+        crate::linux::desktop::save(mime, data, done);
+    }
+    #[cfg(windows)]
+    if let Some(p) = save_dialog(crate::window_handle(a), mime) {
+        let r = std::fs::write(&p, data.as_bytes());
+        done(a, p, r);
+    }
+}
+
+#[cfg(unix)]
+pub use crate::linux::desktop::from_clipboard;
+
 // ---- Windows: the file dialog and the clipboard ---------------------------------------------------------------
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// The Open dialog for pictures (several at once), and recordings and videos too (`media`: their patterns).
-pub fn pick_files(owner: Option<isize>, media: &str) -> Vec<PathBuf> {
+pub fn pick_files(a: &mut crate::App, media: &str, done: impl FnOnce(&mut crate::App, Vec<PathBuf>) + Send + 'static) {
     const PICTURES: &str = "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp";
     if media.is_empty() {
-        return open_dialog(owner, "Attach pictures", &format!("Pictures\0{PICTURES}\0All files\0*.*\0\0"), true);
+        return ask(a, "Attach pictures", &format!("Pictures\0{PICTURES}\0All files\0*.*\0\0"), true, done);
     }
-    open_dialog(owner, "Attach files", &format!("Pictures, sound and video\0{PICTURES};{media}\0Pictures\0{PICTURES}\0Sound and video\0{media}\0All files\0*.*\0\0"), true)
+    ask(a, "Attach files", &format!("Pictures, sound and video\0{PICTURES};{media}\0Pictures\0{PICTURES}\0Sound and video\0{media}\0All files\0*.*\0\0"), true, done)
 }
 
+#[cfg(windows)]
 /// A Windows Open dialog (`filter`: name\0pattern\0…\0\0). Kept out of Windows' recent files.
 pub fn open_dialog(owner: Option<isize>, title: &str, filter: &str, multi: bool) -> Vec<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -215,6 +253,7 @@ pub fn open_dialog(owner: Option<isize>, title: &str, filter: &str, multi: bool)
     }
 }
 
+#[cfg(windows)]
 /// A Windows Save dialog for one picture. Kept out of Windows' recent files; asks before replacing a file.
 pub fn save_dialog(owner: Option<isize>, mime: &str) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -253,6 +292,7 @@ pub enum Clip {
     Nothing,
 }
 
+#[cfg(windows)]
 /// A picture (or copied picture files) on the clipboard; Nothing lets Ctrl+V paste text as usual.
 pub fn from_clipboard() -> Clip {
     use windows_sys::Win32::System::DataExchange::*;
@@ -304,6 +344,7 @@ pub fn from_clipboard() -> Clip {
     }
 }
 
+#[cfg(windows)]
 unsafe fn drop_files(h: windows_sys::Win32::UI::Shell::HDROP) -> Vec<PathBuf> {
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
     unsafe {
@@ -319,6 +360,7 @@ unsafe fn drop_files(h: windows_sys::Win32::UI::Shell::HDROP) -> Vec<PathBuf> {
     }
 }
 
+#[cfg(windows)]
 /// A clipboard DIB as a .bmp file (the decoder reads files): the 14-byte file header in front.
 fn dib_to_bmp(dib: &SecureBuf) -> Option<SecureBuf> {
     let d = dib.as_bytes();
@@ -376,6 +418,7 @@ pub mod tests {
         assert!(from_bytes(b"not a picture").is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn clipboard_dib_becomes_bmp() {
         // a 1x1 24-bit DIB: 40-byte header, then one padded row

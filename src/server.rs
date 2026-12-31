@@ -26,6 +26,13 @@ pub const LLAMA_PREFIX: &str = "llama:";
 /// Who we are to the gateway. The same on every request: two names would be two apps, which wait for each other.
 pub const APP_HEADER: &str = "X-App: QwkChat";
 
+/// Where QwkTray keeps its settings: on Linux not beside the program.
+#[cfg(unix)]
+pub fn launcher_dir() -> PathBuf {
+    crate::linux::config_home().join("qwktray")
+}
+
+#[cfg(windows)]
 pub fn launcher_dir() -> PathBuf {
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
     launcher_in(here, &PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()))
@@ -33,6 +40,7 @@ pub fn launcher_dir() -> PathBuf {
 
 /// QwkTray belongs in the folder QwkChat is in (`here`). When it isn't there (e.g. running from target\), an install
 /// from before the apps were renamed is still found in its folder, "Qwen Launcher".
+#[cfg_attr(unix, allow(dead_code))]
 fn launcher_in(here: PathBuf, home: &Path) -> PathBuf {
     if ["tray-settings.json", "QwkTray.exe", "QwenTray.exe"].iter().any(|f| here.join(f).exists()) {
         return here;
@@ -41,12 +49,36 @@ fn launcher_in(here: PathBuf, home: &Path) -> PathBuf {
     if old.is_dir() { old } else { here }
 }
 
+/// Beside this program, or on PATH.
+#[cfg(unix)]
+pub fn tray_exe() -> PathBuf {
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
+    ["qwktray", "QwkTray"].iter().map(|n| here.join(n)).find(|p| p.is_file()).or_else(|| crate::linux::on_path("qwktray")).unwrap_or_else(|| here.join("qwktray"))
+}
+
+#[cfg(windows)]
 pub fn tray_exe() -> PathBuf {
     // (it was called QwenTray.exe before)
     let dir = launcher_dir();
     let old = dir.join("QwenTray.exe");
     let new = dir.join("QwkTray.exe");
     if !new.exists() && old.exists() { old } else { new }
+}
+
+/// Start one of our own programs, QwkTray or another QwkChat, to go on by itself.
+pub fn start_program(exe: &Path, args: &[&str]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return crate::linux::start_program(exe, args);
+    #[cfg(windows)]
+    std::process::Command::new(exe).args(args).spawn().map(|_| ())
+}
+
+/// QwkTray's model packs.
+fn packs_dir() -> PathBuf {
+    #[cfg(unix)]
+    return crate::linux::data_home().join("qwktray").join("extensions");
+    #[cfg(windows)]
+    launcher_dir().join("extensions")
 }
 
 fn read_json(path: &PathBuf) -> Option<Value> {
@@ -125,9 +157,12 @@ pub fn discover() -> Endpoint {
 /// The tray's current model (`want` empty), or the model `want` names (a Strata preset or `llama:<name>`).
 pub fn discover_for(want: &str) -> Endpoint {
     let settings = read_json(&launcher_dir().join("tray-settings.json"));
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    #[cfg(unix)]
+    let strata = crate::linux::data_home().join("strata").join("launch");
+    #[cfg(windows)]
+    let strata = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Strata").join("launch");
     resolve(settings.as_ref(), want, |preset| {
-        read_json(&local.join(format!(r"Strata\launch\{preset}.json")))
+        read_json(&strata.join(format!("{preset}.json")))
             .and_then(|v| v.get("port").and_then(Value::as_u64))
             .and_then(|p| u16::try_from(p).ok())
     })
@@ -307,7 +342,7 @@ fn unload_llama(s: Server) -> Unload {
         return Unload::NotLoaded;
     }
     let exe = tray_exe();
-    if let Err(e) = std::process::Command::new(&exe).arg("--unload").spawn() {
+    if let Err(e) = start_program(&exe, &["--unload"]) {
         return Unload::Failed(format!("couldn't run {}: {e}", exe.display()));
     }
     let until = Instant::now() + Duration::from_secs(20);
@@ -566,13 +601,13 @@ pub fn gateway_preview(port: u16, id: &str) -> Option<crate::secure::SecureBuf> 
 /// The backend a voice model runs on ("breeze", "audiocpp"), by the tray's own note on it; "" when it has none.
 pub fn voice_backend(id: &str) -> String {
     let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !id.contains("..");
-    let v = if safe { read_json(&launcher_dir().join("extensions").join(format!("{id}.json"))) } else { None };
+    let v = if safe { read_json(&packs_dir().join(format!("{id}.json"))) } else { None };
     v.and_then(|v| v["backend"].as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// The program that runs speech recognition here, if the tray knows one (it's the same that runs some voices).
 pub fn audio_server() -> Option<std::path::PathBuf> {
-    std::fs::read_dir(launcher_dir().join("extensions")).ok()?.flatten().filter_map(|e| read_json(&e.path())).filter(|v| v["backend"] == "audiocpp").find_map(|v| Some(std::path::PathBuf::from(v["exe"].as_str()?))).filter(|p| p.is_file())
+    std::fs::read_dir(packs_dir()).ok()?.flatten().filter_map(|e| read_json(&e.path())).filter(|v| v["backend"] == "audiocpp").find_map(|v| Some(std::path::PathBuf::from(v["exe"].as_str()?))).filter(|p| p.is_file())
 }
 
 /// POST a body to a server on this PC, as [`gateway_post`] says.
@@ -801,7 +836,11 @@ fn holds(v: &Value, text: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
+pub use crate::linux::gpu_gb;
+
 /// The graphics card's memory in GB, from its driver's registry entry (the card with the most wins; 0: unknown).
+#[cfg(windows)]
 pub fn gpu_gb() -> f64 {
     use windows_sys::Win32::System::Registry::*;
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
@@ -824,12 +863,9 @@ pub fn gpu_gb() -> f64 {
 pub fn start_model() -> Result<(), String> {
     let exe = tray_exe();
     if !exe.is_file() {
-        return Err("QwkChat needs QwkTray to run models, and it isn't here. Put QwkChat.exe in the same folder as QwkTray.exe.".into());
+        return Err(if cfg!(windows) { "QwkChat needs QwkTray to run models, and it isn't here. Put QwkChat.exe in the same folder as QwkTray.exe." } else { "QwkChat needs QwkTray to run models, and it isn't installed." }.into());
     }
-    std::process::Command::new(&exe)
-        .arg("--start")
-        .spawn()
-        .map(|_| ())
+    start_program(&exe, &["--start"])
         .map_err(|e| format!("Couldn't run {}: {e}", exe.display()))
 }
 

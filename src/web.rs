@@ -630,6 +630,11 @@ fn decode(kind: &str, body: &[u8]) -> String {
         "koi8-u" => 21866,
         n => n.strip_prefix("windows-").or(n.strip_prefix("cp")).and_then(|n| n.parse().ok()).filter(|n| (1250..=1258).contains(n)).or_else(|| n.strip_prefix("iso-8859-").and_then(|n| n.parse::<u32>().ok()).filter(|n| (2..=15).contains(n)).map(|n| 28590 + n)).unwrap_or(0),
     };
+    #[cfg(unix)]
+    if let Some(e) = (code != 0).then(|| encoding_rs::Encoding::for_label(name.as_bytes())).flatten() {
+        return e.decode(body).0.into_owned();
+    }
+    #[cfg(windows)]
     if code != 0 && !body.is_empty() {
         use windows_sys::Win32::Globalization::MultiByteToWideChar;
         let n = unsafe { MultiByteToWideChar(code, 0, body.as_ptr(), body.len() as i32, std::ptr::null_mut(), 0) };

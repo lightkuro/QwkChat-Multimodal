@@ -104,8 +104,10 @@ impl Protection {
     pub fn describe(self) -> &'static str {
         match self {
             Protection::None => "kept as plain files, without encryption",
+            Protection::Windows if cfg!(unix) => "encrypted with a key that's in your keyring, which opens when you sign in",
             Protection::Windows => "encrypted with a key that only your Windows account on this PC can open",
             Protection::Passphrase => "encrypted with your passphrase",
+            Protection::Both if cfg!(unix) => "encrypted with your passphrase and locked to your keyring on this PC",
             Protection::Both => "encrypted with your passphrase and locked to your Windows account on this PC",
         }
     }
@@ -124,6 +126,7 @@ impl std::fmt::Display for VaultError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VaultError::WrongPassphrase => write!(f, "That passphrase is wrong."),
+            VaultError::Windows(e) if cfg!(unix) => write!(f, "The keyring didn't open the key: {e}. It only opens with the keyring it was set up with."),
             VaultError::Windows(e) => write!(f, "Windows wouldn't open the key ({e}). It only opens for the Windows account that set it up, on this PC."),
             VaultError::Damaged(e) => write!(f, "The saved-chat files are damaged ({e})."),
             VaultError::Io(e) => write!(f, "Couldn't read or write the saved chats ({e})."),
@@ -172,6 +175,12 @@ pub fn vault_dir() -> PathBuf {
 
 // ---- DPAPI ----------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
+pub fn dpapi(data: &[u8], protect: bool) -> Result<SecureBuf, String> {
+    crate::linux::keyring::dpapi(data, DPAPI_ENTROPY, protect)
+}
+
+#[cfg(windows)]
 pub fn dpapi(data: &[u8], protect: bool) -> Result<SecureBuf, String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::*;
@@ -426,6 +435,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
 }
 
 /// How many names a file has.
+#[cfg(unix)]
+fn names_of(f: &std::fs::File) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().ok().map(|m| m.nlink() as u32)
+}
+
+#[cfg(windows)]
 fn names_of(f: &std::fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -501,14 +517,26 @@ pub fn settle(path: &Path) {
 
 /// Only one QwkChat process at a time works on how a vault is kept: a temporary chat's window, which opens it to read
 /// its agents, must not meet it half encrypted. Held until dropped (on the same thread).
+#[cfg(windows)]
 struct Claim(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(unix)]
+struct Claim(#[allow(dead_code)] crate::linux::Lock);
 
 impl Claim {
     fn take(dir: &Path, wait: Duration) -> Result<Claim, VaultError> {
+        #[cfg(unix)]
+        if let Some(l) = crate::linux::lock(&format!("qwkchat-vault-{:016x}.lock", mark(&dir.to_string_lossy())), wait) {
+            return Ok(Claim(l));
+        }
+        #[cfg(windows)]
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        #[cfg(windows)]
         use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        #[cfg(windows)]
         let name = format!("Local\\QwkChat-Vault-{:016x}", mark(&dir.to_string_lossy().to_lowercase()));
+        #[cfg(windows)]
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        #[cfg(windows)]
         unsafe {
             let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
             if !m.is_null() {
@@ -522,6 +550,7 @@ impl Claim {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Claim {
     fn drop(&mut self) {
         unsafe {
@@ -2103,7 +2132,8 @@ mod tests {
         s
     }
 
-    /// Another program has the file open and shares it with nobody.
+    /// Another program has the file open and shares it with nobody. (On Linux nothing can hold a file like that.)
+    #[cfg(windows)]
     fn hold(p: &Path) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap()
@@ -2113,6 +2143,7 @@ mod tests {
         std::fs::read_to_string(dir.join("vault.json")).unwrap().contains("mixed")
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_busy_file_never_loses_its_key() {
         for ext in ["qcv", "qcm"] {
@@ -2162,6 +2193,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_folders_key_stays_while_a_chat_needs_it() {
         for ext in ["qcv", "qcm"] {
@@ -2281,8 +2313,13 @@ mod tests {
         let (p, q) = (dir.join("a"), dir.join("b"));
         std::fs::write(&p, vec![7u8; 200_000]).unwrap();
         // (a handle from before sees what became of the file's own blocks)
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().read(true).share_mode(7).open(&p).unwrap();
+        #[cfg(windows)]
+        let mut f = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(7).open(&p).unwrap()
+        };
+        #[cfg(unix)]
+        let mut f = std::fs::File::open(&p).unwrap();
         shred(&p);
         let mut now = Vec::new();
         std::io::Read::read_to_end(&mut f, &mut now).unwrap();
