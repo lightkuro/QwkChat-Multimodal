@@ -208,7 +208,11 @@ pub fn save(mime: &str, data: &SecureBuf, done: impl FnOnce(&mut App, PathBuf, s
         ASKING.store(false, Ordering::SeqCst);
         let Some(p) = path else { return };
         let p = if p.extension().is_none() { p.with_extension(ext) } else { p };
+        let new = !p.exists();
         let r = std::fs::write(&p, data.as_bytes());
+        if new && r.is_ok() {
+            super::ordinary(&p);
+        }
         crate::later(move |a| done(a, p, r));
     });
 }

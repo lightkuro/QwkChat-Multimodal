@@ -11,15 +11,30 @@ pub mod sound;
 
 use std::path::PathBuf;
 
+/// The file permissions and crash dump size this app was started with, which [`begin`] tightens for the app itself. The
+/// programs it starts get these back: a browser's downloads are none of its business.
+static GIVEN: std::sync::OnceLock<(libc::mode_t, libc::rlim_t)> = std::sync::OnceLock::new();
+
 /// Windows' `creation_flags`, so that the shared code can start programs the same way. What's started gets a process group
-/// of its own, so it can be ended as a whole.
+/// of its own, so it can be ended as a whole, and the permissions this app was given.
 pub trait CommandExt {
     fn creation_flags(&mut self, flags: u32) -> &mut Self;
 }
 
 impl CommandExt for std::process::Command {
     fn creation_flags(&mut self, _flags: u32) -> &mut Self {
-        std::os::unix::process::CommandExt::process_group(self, 0)
+        use std::os::unix::process::CommandExt;
+        if let Some(&(mask, core)) = GIVEN.get() {
+            // SAFETY: only calls that are allowed between fork and exec
+            unsafe {
+                self.pre_exec(move || {
+                    libc::umask(mask);
+                    set_core(core);
+                    Ok(())
+                });
+            }
+        }
+        self.process_group(0)
     }
 }
 
@@ -77,12 +92,46 @@ pub fn start_program(exe: &std::path::Path, args: &[&str]) -> std::io::Result<()
     Ok(())
 }
 
+/// How large a crash dump may get, up to what the system allows.
+fn set_core(size: libc::rlim_t) -> libc::rlim_t {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_CORE, &mut l) != 0 {
+            return 0;
+        }
+        let was = l.rlim_cur;
+        l.rlim_cur = size.min(l.rlim_max);
+        libc::setrlimit(libc::RLIMIT_CORE, &l);
+        was
+    }
+}
+
+/// What this app was started with to show that the user asked for it: with it, the desktop lets the first window come to the
+/// front. It works once.
+static ASKED_FOR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn asked_for() -> Option<String> {
+    ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// At the very start: files this app makes are for this user only, and a crash leaves no copy of the memory on the disk.
 pub fn begin() {
+    let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty());
+    let (wayland, x11) = (std::env::var("XDG_ACTIVATION_TOKEN").ok(), std::env::var("DESKTOP_STARTUP_ID").ok());
+    *ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner()) = if on_wayland { wayland.or(x11) } else { x11 }.filter(|t| !t.is_empty());
+    // SAFETY: nothing else runs yet. (The programs started from here must not take it for theirs)
     unsafe {
-        libc::umask(0o077);
-        libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 });
+        std::env::remove_var("XDG_ACTIVATION_TOKEN");
+        std::env::remove_var("DESKTOP_STARTUP_ID");
     }
+    // (1 and not 0: where crashes go to a reporting program, as on Ubuntu and Fedora, Linux ignores every limit but this one)
+    GIVEN.get_or_init(|| (unsafe { libc::umask(0o077) }, set_core(1)));
+}
+
+/// A file the user saved somewhere is an ordinary one of theirs, not one of this app's.
+pub fn ordinary(path: &std::path::Path) {
+    let mask = GIVEN.get().map_or(0o022, |g| g.0);
+    let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666 & !mask));
 }
 
 /// A lock on a file in [`runtime`], held until it's dropped (or the process ends).
@@ -133,4 +182,39 @@ pub fn font_families() -> Vec<String> {
     v.sort();
     v.dedup();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app's own files are private, but not those of the programs it starts, nor what the user saves.
+    #[test]
+    fn programs_get_the_usual_permissions_back() {
+        // (in a process of its own: these count for all of it, and other tests run beside this one)
+        if std::env::var_os("QWKCHAT_TEST_MASK").is_none() {
+            let me = std::env::current_exe().unwrap();
+            let o = std::process::Command::new("sh").args(["-c", "umask 022; exec \"$0\" --exact linux::tests::programs_get_the_usual_permissions_back"]).arg(me).env("QWKCHAT_TEST_MASK", "1").output().unwrap();
+            return assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let limit = || unsafe {
+            let mut l: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_CORE, &mut l);
+            l
+        };
+        let before = limit();
+        begin();
+        assert_eq!((limit().rlim_cur, limit().rlim_max), (before.rlim_max.min(1), before.rlim_max));
+        let o = std::process::Command::new("sh").args(["-c", "umask; ulimit -c"]).creation_flags(0).output().unwrap();
+        let core = if before.rlim_cur == libc::RLIM_INFINITY { "unlimited".to_string() } else { (before.rlim_cur / 512).to_string() };
+        assert_eq!(String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>(), ["0022", core.as_str()]);
+        let p = std::env::temp_dir().join(format!("qwkchat-mask-{}", std::process::id()));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        std::fs::write(&p, "x").unwrap();
+        assert_eq!(mode(&p), 0o600);
+        ordinary(&p);
+        assert_eq!(mode(&p), 0o644);
+        let _ = std::fs::remove_file(&p);
+    }
 }
