@@ -40,10 +40,24 @@ ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
 pulldown-latex = "0.8"
 serde_json = "1.0.157"
 slint = { version = "1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "raw-window-handle-06", "compat-1-2", "unstable-winit-030"] }
+zeroize = "1.8"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Time", "Win32_Globalization"] }
 # Windows' own decoder, for recordings that aren't WAV files (the same crate Slint uses, so no extra download)
 windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
-zeroize = "1.8"
+
+# what Linux has no part of the system for (src/linux)
+[target.'cfg(unix)'.dependencies]
+alsa = "0.10"
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+encoding_rs = "0.8"
+i-slint-backend-winit = { version = "=1.19.1", default-features = false, features = ["x11", "wayland"] }
+libc = "0.2"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+slint = { version = "1.19.1", default-features = false, features = ["backend-winit-x11", "backend-winit-wayland"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+zbus = "5"
 
 [build-dependencies]
 slint-build = "1.19.1"

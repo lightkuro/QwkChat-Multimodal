@@ -293,6 +293,9 @@ export struct ProfileItem {
 }
 
 export global Bridge {
+    // running on Linux: some words differ
+    in property <bool> linux;
+    in property <string> login: linux ? "desktop login" : "Windows login";
     // unknown | down | starting | unloaded | ready
     in property <string> status: "unknown";
     in property <string> model;
@@ -2710,7 +2713,7 @@ component SetupView inherits Rectangle {
             }
             Choice {
                 on: root.pick == "windows";
-                title: "Encrypted, opened by your Windows login";
+                title: "Encrypted, opened by your " + Bridge.login;
                 text: "Opens by itself when you're signed in. The files are useless on another PC or account, but any program you run could open them.";
                 picked => { root.pick = "windows"; }
             }
@@ -2723,7 +2726,7 @@ component SetupView inherits Rectangle {
             Choice {
                 on: root.pick == "both";
                 title: "Encrypted, both";
-                text: "Needs your Windows account on this PC and the passphrase.";
+                text: Bridge.linux ? "Needs your keyring on this PC and the passphrase." : "Needs your Windows account on this PC and the passphrase.";
                 picked => { root.pick = "both"; }
             }
             if root.needs-pass: Field {
@@ -2811,7 +2814,7 @@ component UnlockView inherits Rectangle {
                     enabled: !Bridge.working;
                     clicked => { Bridge.unlock(root.pass); root.pass = ""; }
                 }
-                if Bridge.unlock-windows: Btn { text: "Open with Windows"; has-icon: false; enabled: !Bridge.working; tip: "Your Windows login opens them too"; clicked => { root.pass = ""; Bridge.unlock-with-windows(); } }
+                if Bridge.unlock-windows: Btn { text: Bridge.linux ? "Open with my login" : "Open with Windows"; has-icon: false; enabled: !Bridge.working; tip: "Your " + Bridge.login + " opens them too"; clicked => { root.pass = ""; Bridge.unlock-with-windows(); } }
                 Btn {
                     text: "Temporary chat";
                     kind: "quiet";
@@ -4351,7 +4354,7 @@ component SettingsSheet inherits Rectangle {
                             if Bridge.engine == "Search key": SRow {
                                 label: "Key";
                                 find: "Search key";
-                                help: "Kept on this PC, encrypted for your Windows account.";
+                                help: Bridge.linux ? "Kept on this PC, encrypted with your keyring." : "Kept on this PC, encrypted for your Windows account.";
                                 key-field := SField {
                                     horizontal-stretch: 1;
                                     password: true;
@@ -4563,7 +4566,7 @@ component SettingsSheet inherits Rectangle {
                             if (Bridge.remote-on || Bridge.lan-on) && Bridge.remote-code != "": SBody {
                                 HorizontalLayout {
                                     spacing: 12px;
-                                    SelText { text: Bridge.remote-code; font-size: 20px; font-family: "Consolas"; width: 100px; height: 28px; vertical-alignment: center; }
+                                    SelText { text: Bridge.remote-code; font-size: 20px; font-family: Theme.mono; width: 100px; height: 28px; vertical-alignment: center; }
                                     Text { text: "the code right now"; color: Theme.faint; font-size: 12.5px; vertical-alignment: center; horizontal-stretch: 1; }
                                 }
                             }
@@ -4617,7 +4620,7 @@ component SettingsSheet inherits Rectangle {
                                 if Bridge.lan-on && Bridge.lan-https: SNote { text: "Fingerprint (SHA-256): " + Bridge.lan-print; tone: Theme.faint; }
                                 if Bridge.lan-on: SRow {
                                     label: "Firewall";
-                                    help: "If a device can't connect: allow QwkChat on private networks when Windows asks.\nOr run this command as administrator.";
+                                    help: Bridge.linux ? "If a device can't connect and this PC has a firewall on, run this command in a terminal." : "If a device can't connect: allow QwkChat on private networks when Windows asks.\nOr run this command as administrator.";
                                     SBtn { text: "Copy the command"; has-icon: true; icon: @image-url("icons/copy.svg"); tip: Bridge.lan-firewall; clicked => { Bridge.copy-firewall(); } }
                                     Rectangle { horizontal-stretch: 1; }
                                 }
@@ -4695,7 +4698,7 @@ component SettingsSheet inherits Rectangle {
                             property <int> done: Bridge.spare-done;
                             changed done => { self.p1 = ""; self.p2 = ""; }
                             title: "Backup password";
-                            help: (Bridge.has-spare ? "Either this or your Windows login opens your chats.\nThe password works even if this Windows account is lost.\nLock, in the sidebar, locks them now." : "Your Windows login opens your chats.\nA password also lets you lock them, open them if this Windows account is lost,\nand sign in from your phone in guest mode.") + "\nUse a long one: anyone who copies the files could try to guess it.";
+                            help: (Bridge.has-spare ? "Either this or your " + Bridge.login + " opens your chats.\nThe password works even if this account is lost.\nLock, in the sidebar, locks them now." : "Your " + Bridge.login + " opens your chats.\nA password also lets you lock them, open them if this account is lost,\nand sign in from your phone in guest mode.") + "\nUse a long one: anyone who copies the files could try to guess it.";
                             SRow {
                                 label: Bridge.has-spare ? "New password" : "Password";
                                 SField { horizontal-stretch: 1; placeholder: "8 characters or more"; password: true; text <=> spare.p1; }
@@ -4710,7 +4713,7 @@ component SettingsSheet inherits Rectangle {
                                     alignment: start;
                                     spacing: 8px;
                                     SBtn { text: Bridge.has-spare ? "Change the password" : "Add the password"; kind: "primary"; enabled: spare.p1 != "" && spare.p2 != ""; clicked => { Bridge.set-spare(spare.p1, spare.p2); } }
-                                    if Bridge.has-spare: SBtn { text: "Remove it"; kind: "quiet"; tip: "Then only your Windows login opens your chats"; clicked => { Bridge.set-spare("", ""); } }
+                                    if Bridge.has-spare: SBtn { text: "Remove it"; kind: "quiet"; tip: "Then only your " + Bridge.login + " opens your chats"; clicked => { Bridge.set-spare("", ""); } }
                                 }
                             }
                         }
@@ -4723,7 +4726,7 @@ component SettingsSheet inherits Rectangle {
                             title: "Look";
                             SRow {
                                 label: "Size";
-                                help: "On top of Windows' own scaling.\nCtrl and + or - changes it anywhere.\nCtrl+0 goes back to Automatic.";
+                                help: "On top of the system's own scaling.\nCtrl and + or - changes it anywhere.\nCtrl+0 goes back to Automatic.";
                                 SDrop {
                                     horizontal-stretch: 1;
                                     items: [{id: "auto", name: "Automatic (" + Bridge.zoom-now + " now)", note: "larger in a large window"}, {id: "90", name: "90%"}, {id: "100", name: "100%"}, {id: "110", name: "110%"}, {id: "125", name: "125%"}, {id: "140", name: "140%"}, {id: "160", name: "160%"}, {id: "180", name: "180%"}];
@@ -4733,7 +4736,7 @@ component SettingsSheet inherits Rectangle {
                             }
                             SRow {
                                 label: "Light or dark";
-                                SSeg { options: ["Like Windows", "Light", "Dark"]; value: Bridge.theme-mode == "light" ? "Light" : Bridge.theme-mode == "dark" ? "Dark" : "Like Windows"; picked(o) => { Bridge.set-theme(o == "Light" ? "light" : o == "Dark" ? "dark" : ""); } }
+                                SSeg { options: [Bridge.linux ? "Like the desktop" : "Like Windows", "Light", "Dark"]; value: Bridge.theme-mode == "light" ? "Light" : Bridge.theme-mode == "dark" ? "Dark" : Bridge.linux ? "Like the desktop" : "Like Windows"; picked(o) => { Bridge.set-theme(o == "Light" ? "light" : o == "Dark" ? "dark" : ""); } }
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             SRow {

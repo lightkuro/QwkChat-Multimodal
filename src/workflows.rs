@@ -125,8 +125,11 @@ fn add(a: &mut App, file: &std::path::Path) -> Result<String, String> {
 }
 
 pub fn from_file(a: &mut App) {
-    let Some(p) = crate::attach::open_dialog(crate::window_handle(a), "A workflow exported from ComfyUI (API)", "ComfyUI workflow\0*.json\0\0", false).into_iter().next() else { return };
-    let done = add(a, &p);
+    crate::attach::ask(a, "A workflow exported from ComfyUI (API)", "ComfyUI workflow\0*.json\0\0", false, |a, files| add_file(a, &files[0]));
+}
+
+fn add_file(a: &mut App, p: &std::path::Path) {
+    let done = add(a, p);
     let b = a.ui.global::<Bridge>();
     match done {
         Ok(name) => {

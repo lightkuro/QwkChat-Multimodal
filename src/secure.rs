@@ -9,11 +9,17 @@
 //!   [`forget_clipboard`] empties it again on Clear/exit if it still holds what we put there.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_NO_SYSTEM_RESOURCES, ERROR_WORKING_SET_QUOTA, GetLastError};
+#[cfg(windows)]
 use windows_sys::Win32::System::DataExchange::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize};
 use zeroize::Zeroize;
 
@@ -56,6 +62,17 @@ unsafe impl GlobalAlloc for ZeroOnFree {
 }
 
 const PAGE: usize = 4096;
+
+/// Lock pages into RAM.
+#[cfg(unix)]
+fn lock(p: *mut u8, n: usize) -> bool {
+    let ok = crate::linux::memory::lock(p, n);
+    if !ok {
+        ALL_LOCKED.store(false, Ordering::Relaxed);
+    }
+    ok
+}
+
 /// false once any buffer couldn't be locked (shown in the badge's tooltip)
 static ALL_LOCKED: AtomicBool = AtomicBool::new(true);
 
@@ -63,6 +80,7 @@ pub fn all_locked() -> bool {
     ALL_LOCKED.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
 /// Lock pages into RAM; if the working-set quota is the limit, raise it once and retry.
 fn lock(p: *mut u8, n: usize) -> bool {
     unsafe {
@@ -146,6 +164,9 @@ impl SecureBuf {
             return;
         }
         let cap = need.max(self.cap * 2).max(PAGE).div_ceil(PAGE) * PAGE;
+        #[cfg(unix)]
+        let p = crate::linux::memory::pages(cap);
+        #[cfg(windows)]
         let p = unsafe { VirtualAlloc(std::ptr::null(), cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
         if p.is_null() {
             std::alloc::handle_alloc_error(Layout::from_size_align(cap, PAGE).unwrap());
@@ -218,9 +239,13 @@ impl SecureBuf {
         unsafe {
             let s = std::slice::from_raw_parts_mut(self.ptr, self.cap);
             s.zeroize();
+            #[cfg(unix)]
+            crate::linux::memory::give_back(self.ptr, self.cap);
+            #[cfg(windows)]
             if self.locked {
                 VirtualUnlock(self.ptr as _, self.cap);
             }
+            #[cfg(windows)]
             VirtualFree(self.ptr as _, 0, MEM_RELEASE);
         }
         self.ptr = std::ptr::null_mut();
@@ -339,15 +364,33 @@ impl Zeroize for SecureText {
     }
 }
 
+/// Copy text, marked so that it stays out of clipboard histories.
+#[cfg(unix)]
+pub fn copy_private(text: &str) -> bool {
+    // (coloured code is shown with hard spaces: they're copied as the plain ones they stand for)
+    crate::linux::desktop::copy_text(text.replace('\u{a0}', " "))
+}
+
+#[cfg(unix)]
+pub fn copy_private_picture(w: u32, h: u32, rgba: &[u8]) -> bool {
+    w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4 && crate::linux::desktop::copy_picture(w, h, rgba)
+}
+
+#[cfg(unix)]
+pub use crate::linux::desktop::forget as forget_clipboard;
+
 // ---- clipboard ----------------------------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// The clipboard's sequence number right after our last copy (0: nothing of ours there).
 static OUR_CLIP: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 unsafe fn global_copy(bytes: &[u8]) -> *mut core::ffi::c_void {
     unsafe {
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
@@ -362,6 +405,7 @@ unsafe fn global_copy(bytes: &[u8]) -> *mut core::ffi::c_void {
     }
 }
 
+#[cfg(windows)]
 /// Copy text so that Windows keeps it out of clipboard history (Win+V) and doesn't sync it to other devices.
 pub fn copy_private(text: &str) -> bool {
     // (coloured code is shown with hard spaces: they're copied as the plain ones they stand for)
@@ -373,6 +417,7 @@ pub fn copy_private(text: &str) -> bool {
     ok
 }
 
+#[cfg(windows)]
 /// The same for a picture (RGBA pixels), as every app takes one: a 32-bit bitmap.
 pub fn copy_private_picture(w: u32, h: u32, rgba: &[u8]) -> bool {
     if w == 0 || h == 0 || rgba.len() != w as usize * h as usize * 4 {
@@ -396,6 +441,7 @@ pub fn copy_private_picture(w: u32, h: u32, rgba: &[u8]) -> bool {
     copy_as(8 /* CF_DIB */, dib.as_bytes())
 }
 
+#[cfg(windows)]
 fn copy_as(format: u32, bytes: &[u8]) -> bool {
     let ok = unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -420,6 +466,7 @@ fn copy_as(format: u32, bytes: &[u8]) -> bool {
     ok
 }
 
+#[cfg(windows)]
 /// Empty the clipboard if it still holds the text we last copied.
 pub fn forget_clipboard() {
     let ours = OUR_CLIP.swap(0, Ordering::Relaxed);

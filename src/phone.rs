@@ -739,7 +739,7 @@ fn pc_pages(ui: &ChatWindow) -> Vec<Value> {
     out.push(page("display", "Display", "sun", vec![
         section("Everywhere", "Light or dark follows this device", false, vec![choice("color", "Color", "", look::THEMES.iter().map(|t| json!({"id": t.0, "name": t.1})).collect(), &b.get_theme()), choice("app_icon", "App icon", "", b.get_app_icons().iter().map(|i| json!({"id": i.id.as_str(), "name": i.name.as_str()})).collect(), &b.get_app_icon())]),
         section("The PC's window", "", false, vec![
-            choice("theme", "Light or dark", "", few(&[("", "Like Windows"), ("light", "Light"), ("dark", "Dark")]), &b.get_theme_mode()),
+            choice("theme", "Light or dark", "", few(&[("", if cfg!(windows) { "Like Windows" } else { "Like the desktop" }), ("light", "Light"), ("dark", "Dark")]), &b.get_theme_mode()),
             choice("zoom", "Size", "", few(&zoom), &b.get_zoom()),
             choice("font", "Font", "", picks(b.get_fonts()), &b.get_font()),
             adv(choice("code_font", "Code font", "", picks(b.get_mono_fonts()), &b.get_mono_font()), !b.get_mono_font().is_empty()),

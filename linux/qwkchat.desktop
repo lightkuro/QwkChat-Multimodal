@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=QwkChat
+GenericName=AI chat
+Comment=A private chat with the AI models on this PC
+Exec=qwkchat
+Icon=qwkchat
+Terminal=false
+Categories=Network;Chat;
+Keywords=AI;LLM;chat;assistant;
+StartupWMClass=qwkchat
+Actions=temporary;
+
+[Desktop Action temporary]
+Name=Temporary chat
+Exec=qwkchat --temporary

@@ -45,7 +45,7 @@ pub fn server(ip: IpAddr, name: &str) -> Result<(Arc<rustls::ServerConfig>, Stri
         Some(x) => x,
         None => {
             let (cert, key) = make(ip, name)?;
-            let wrapped = vault::dpapi(&key, true).map_err(|e| format!("Windows wouldn't keep the certificate's key ({e})."))?;
+            let wrapped = vault::dpapi(&key, true).map_err(|e| format!("The system wouldn't keep the certificate's key ({e})."))?;
             let v = json!({ "ip": ip.to_string(), "cert": b64(&cert), "key": b64(wrapped.as_bytes()) });
             let _ = std::fs::create_dir_all(settings::app_dir());
             std::fs::write(settings::app_dir().join("lan-cert.json"), v.to_string()).map_err(|e| format!("The certificate couldn't be saved ({e})."))?;

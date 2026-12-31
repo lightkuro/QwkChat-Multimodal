@@ -268,11 +268,15 @@ pub fn app_dir() -> PathBuf {
     if let Some(d) = ["QWKCHAT_DATA", "QWENCHAT_DATA"].iter().filter_map(std::env::var_os).find(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
+    #[cfg(unix)]
+    return crate::linux::data_home().join("qwkchat");
+    #[cfg(windows)]
     data_in(&PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()))
 }
 
 /// The app was called Qwen Chat before: a folder with that name holds the chats made then, and stays in use where it
 /// is (nothing is moved, so an old copy of the app and this one never see two different sets).
+#[cfg_attr(unix, allow(dead_code))]
 fn data_in(local: &std::path::Path) -> PathBuf {
     let old = local.join("Qwen Chat");
     if old.is_dir() { old } else { local.join("QwkChat") }

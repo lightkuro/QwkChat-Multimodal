@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+#[cfg(unix)]
+use crate::linux::sound::Out;
+#[cfg(windows)]
 use windows_sys::Win32::Media::Audio::*;
 
 use crate::clip::HEAD;
@@ -14,6 +17,7 @@ use crate::secure::SecureBuf;
 
 const STEP: Duration = Duration::from_millis(15);
 
+#[cfg(windows)]
 /// A block of sound the driver is working on: neither it nor its header may move or go until it's done.
 #[repr(align(16))]
 struct Block {
@@ -22,6 +26,7 @@ struct Block {
     _data: SecureBuf,
 }
 
+#[cfg(windows)]
 impl Block {
     fn new(mut data: SecureBuf, from: usize) -> Box<Block> {
         let len = data.len().saturating_sub(from);
@@ -38,12 +43,15 @@ impl Block {
     }
 }
 
+#[cfg(windows)]
 const HDR: u32 = std::mem::size_of::<WAVEHDR>() as u32;
 
+#[cfg(windows)]
 fn format(channels: u16, rate: u32) -> WAVEFORMATEX {
     WAVEFORMATEX { wFormatTag: 1, nChannels: channels, nSamplesPerSec: rate, nAvgBytesPerSec: rate * channels as u32 * 2, nBlockAlign: channels * 2, wBitsPerSample: 16, cbSize: 0 }
 }
 
+#[cfg(windows)]
 /// The speakers, open for one format.
 struct Out {
     dev: HWAVEOUT,
@@ -52,6 +60,7 @@ struct Out {
     blocks: VecDeque<Box<Block>>,
 }
 
+#[cfg(windows)]
 impl Out {
     fn open(channels: u16, rate: u32) -> Option<Out> {
         let f = format(channels, rate);
@@ -85,6 +94,7 @@ impl Out {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Out {
     fn drop(&mut self) {
         unsafe {
@@ -231,54 +241,64 @@ pub fn listen(stop: Arc<AtomicBool>, paused: Arc<AtomicBool>, hang_ms: usize, mu
         if std::env::var_os("QWKCHAT_TEST").is_some() {
             return pretend(&stop, &paused, &mut turns, &mut got);
         }
-        let f = format(1, MIC_RATE);
-        let mut dev: HWAVEIN = std::ptr::null_mut();
-        let rc = unsafe { waveInOpen(&mut dev, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) };
-        if rc != 0 {
-            got(Heard::Failed(if unsafe { waveInGetNumDevs() } == 0 { "This PC has no microphone.".into() } else { "Windows wouldn't open the microphone (Settings › Privacy & security › Microphone must let desktop apps use it).".into() }));
-            return;
+        #[cfg(unix)]
+        if let Err(e) = crate::linux::sound::record(MIC_RATE, FRAME, &stop, |frame| turns.frame(frame, paused.load(Ordering::SeqCst), &mut got)) {
+            got(Heard::Failed(e));
         }
-        let blank = || {
-            let mut b = SecureBuf::with_capacity(FRAME);
-            b.extend(&[0u8; FRAME]);
-            b
-        };
-        let mut blocks: VecDeque<Box<Block>> = VecDeque::new();
-        for _ in 0..12 {
-            let mut b = Block::new(blank(), 0);
-            unsafe {
-                waveInPrepareHeader(dev, &mut b.head, HDR);
-                waveInAddBuffer(dev, &mut b.head, HDR);
-            }
-            blocks.push_back(b);
-        }
-        unsafe { waveInStart(dev) };
-        while !stop.load(Ordering::SeqCst) {
-            if !blocks.front().is_some_and(|b| b.done()) {
-                std::thread::sleep(STEP);
-                continue;
-            }
-            let mut b = blocks.pop_front().unwrap();
-            let n = (b.head.dwBytesRecorded as usize).min(FRAME);
-            let mut frame = SecureBuf::with_capacity(FRAME);
-            frame.extend(&b._data.as_bytes()[..n]);
-            unsafe {
-                std::ptr::addr_of_mut!(b.head.dwBytesRecorded).write(0);
-                let flags = b.head.dwFlags & !WHDR_DONE;
-                std::ptr::addr_of_mut!(b.head.dwFlags).write_volatile(flags);
-                waveInAddBuffer(dev, &mut b.head, HDR);
-            }
-            blocks.push_back(b);
-            turns.frame(frame, paused.load(Ordering::SeqCst), &mut got);
-        }
-        unsafe {
-            waveInReset(dev);
-            for b in blocks.iter_mut() {
-                waveInUnprepareHeader(dev, &mut b.head, HDR);
-            }
-            waveInClose(dev);
-        }
+        #[cfg(windows)]
+        listen_on_windows(&stop, &paused, &mut turns, &mut got);
     });
+}
+
+#[cfg(windows)]
+fn listen_on_windows(stop: &AtomicBool, paused: &AtomicBool, turns: &mut Turns, got: &mut impl FnMut(Heard)) {
+    let f = format(1, MIC_RATE);
+    let mut dev: HWAVEIN = std::ptr::null_mut();
+    let rc = unsafe { waveInOpen(&mut dev, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) };
+    if rc != 0 {
+        got(Heard::Failed(if unsafe { waveInGetNumDevs() } == 0 { "This PC has no microphone.".into() } else { "Windows wouldn't open the microphone (Settings › Privacy & security › Microphone must let desktop apps use it).".into() }));
+        return;
+    }
+    let blank = || {
+        let mut b = SecureBuf::with_capacity(FRAME);
+        b.extend(&[0u8; FRAME]);
+        b
+    };
+    let mut blocks: VecDeque<Box<Block>> = VecDeque::new();
+    for _ in 0..12 {
+        let mut b = Block::new(blank(), 0);
+        unsafe {
+            waveInPrepareHeader(dev, &mut b.head, HDR);
+            waveInAddBuffer(dev, &mut b.head, HDR);
+        }
+        blocks.push_back(b);
+    }
+    unsafe { waveInStart(dev) };
+    while !stop.load(Ordering::SeqCst) {
+        if !blocks.front().is_some_and(|b| b.done()) {
+            std::thread::sleep(STEP);
+            continue;
+        }
+        let mut b = blocks.pop_front().unwrap();
+        let n = (b.head.dwBytesRecorded as usize).min(FRAME);
+        let mut frame = SecureBuf::with_capacity(FRAME);
+        frame.extend(&b._data.as_bytes()[..n]);
+        unsafe {
+            std::ptr::addr_of_mut!(b.head.dwBytesRecorded).write(0);
+            let flags = b.head.dwFlags & !WHDR_DONE;
+            std::ptr::addr_of_mut!(b.head.dwFlags).write_volatile(flags);
+            waveInAddBuffer(dev, &mut b.head, HDR);
+        }
+        blocks.push_back(b);
+        turns.frame(frame, paused.load(Ordering::SeqCst), got);
+    }
+    unsafe {
+        waveInReset(dev);
+        for b in blocks.iter_mut() {
+            waveInUnprepareHeader(dev, &mut b.head, HDR);
+        }
+        waveInClose(dev);
+    }
 }
 
 /// Makes sentences of the frames.

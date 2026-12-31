@@ -500,12 +500,15 @@ mod tests {
         assert_eq!(l("x \\in \\mathbb{R}, \\; t_{\\text{max}} = 90^\\circ"), "x ∈ ℝ, tₘₐₓ = 90°");
         assert_eq!(l("O(n \\log n)"), "O(n log n)");
         assert!(!line("\\begin{matrix}a\\end{matrix}").1 && line("a_1").1);
-        // unfinished, or nonsense: no loop, no panic
-        for t in ["\\frac{1", "^", "\\", "{{{{", "}}", "\\sqrt[", "\\text{a", "_{", "\\left", &"{".repeat(500), &"\\frac".repeat(300)] {
-            let _ = line(t);
-            let _ = render(t, 1.0);
-            let _ = mathml(t, true);
-        }
+        // unfinished, or nonsense: no loop, no panic (a debug build needs more room for these than a test's thread has)
+        let odd = || {
+            for t in ["\\frac{1", "^", "\\", "{{{{", "}}", "\\sqrt[", "\\text{a", "_{", "\\left", &"{".repeat(500), &"\\frac".repeat(300)] {
+                let _ = line(t);
+                let _ = render(t, 1.0);
+                let _ = mathml(t, true);
+            }
+        };
+        std::thread::Builder::new().stack_size(16 << 20).spawn(odd).unwrap().join().unwrap();
     }
 
     #[test]

@@ -1141,8 +1141,8 @@ pub fn open_profiles(a: &mut App) {
 pub fn check_updates(a: &mut App) {
     let exe = crate::server::tray_exe();
     if !exe.is_file() {
-        flash(a, "QwkTray.exe isn't next to QwkChat");
-    } else if let Err(e) = std::process::Command::new(&exe).arg("--updates").spawn() {
+        flash(a, if cfg!(windows) { "QwkTray.exe isn't next to QwkChat" } else { "QwkTray isn't installed" });
+    } else if let Err(e) = crate::server::start_program(&exe, &["--updates"]) {
         flash(a, &format!("Couldn't run QwkTray ({e})"));
     }
 }

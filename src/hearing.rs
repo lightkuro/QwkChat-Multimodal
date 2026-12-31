@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::windows::process::CommandExt;
+use crate::plugins::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -111,7 +111,7 @@ pub fn sync(a: &mut App) {
         _ if direct(a) => ("", itself),
         (false, _) => ("", "Nothing you say leaves this PC.\nRuns on the processor, only while the microphone is on.\nParakeet is the most accurate; it writes whole sentences.\nNemotron shows the words while you speak."),
         (true, true) => ("No recognition model found.\nGet Parakeet TDT or Nemotron ASR streaming as GGUF files (audio.cpp's Hugging Face page has both, about 1 GB each) and choose their folder.", ""),
-        (true, false) => ("Needs audio.cpp's audiocpp_server.exe and a recognition model (Parakeet TDT or Nemotron ASR streaming, as GGUF).\nChoose the program below, under Recognition program.", ""),
+        (true, false) => ("Needs audio.cpp's audiocpp_server and a recognition model (Parakeet TDT or Nemotron ASR streaming, as GGUF).\nChoose the program below, under Recognition program.", ""),
     };
     let mut items: Vec<PickItem> = list.iter().map(|m| PickItem { id: m.id.as_str().into(), name: m.name.as_str().into(), note: if m.live { "words appear while you speak" } else { "whole sentences, most accurate" }.into() }).collect();
     items.push(PickItem { id: ITSELF.into(), name: "The chat's model itself".into(), note: "hears your voice, not just the words".into() });
@@ -134,21 +134,22 @@ pub fn set(a: &mut App, id: &str) {
 
 pub fn pick_folder(a: &mut App) {
     // (any model file in it says which folder is meant)
-    let file = attach::open_dialog(crate::window_handle(a), "A speech recognition model in that folder", "Models (GGUF)\0*.gguf\0\0", false).into_iter().next();
-    if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
+    attach::ask(a, "A speech recognition model in that folder", "Models (GGUF)\0*.gguf\0\0", false, |a, files| {
+        let Some(dir) = files[0].parent() else { return };
         a.settings.ext.hearing_folder = dir.display().to_string();
-        a.settings.ext.hearing = file.unwrap().display().to_string();
+        a.settings.ext.hearing = files[0].display().to_string();
         let _ = a.settings.save();
         sync(a);
-    }
+    });
 }
 
 pub fn pick_server(a: &mut App) {
-    if let Some(p) = attach::open_dialog(crate::window_handle(a), "audio.cpp's server", "audiocpp_server\0audiocpp_server*.exe\0\0", false).into_iter().next() {
-        a.settings.ext.hearing_server = p.display().to_string();
+    let kind = if cfg!(windows) { "audiocpp_server\0audiocpp_server*.exe\0\0" } else { "All files\0*.*\0\0" };
+    attach::ask(a, "audio.cpp's server", kind, false, |a, files| {
+        a.settings.ext.hearing_server = files[0].display().to_string();
         let _ = a.settings.save();
         sync(a);
-    }
+    });
 }
 
 // ---- the server -----------------------------------------------------------------------------------------------

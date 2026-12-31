@@ -1229,11 +1229,10 @@ fn pictures_from(bytes: &[u8]) -> Result<(Vec<Picture>, Option<u64>), String> {
 }
 
 fn save_file(a: &mut App, mime: &str, data: &SecureBuf) {
-    let Some(path) = attach::save_dialog(crate::window_handle(a), mime) else { return };
-    match std::fs::write(&path, data.as_bytes()) {
+    attach::save(a, mime, data, |a, path, r| match r {
         Ok(()) => flash(a, &format!("Saved to {}", path.display())),
         Err(e) => banner(a, "error", &format!("Couldn't save it ({e}).")),
-    }
+    });
 }
 
 /// Save a picture of message `index` where the user picks.

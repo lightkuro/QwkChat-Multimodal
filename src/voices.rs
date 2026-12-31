@@ -1080,8 +1080,7 @@ pub fn import(a: &mut App) {
     error(a, "");
     let more: String = extras(a).flat_map(|(p, _)| &p.recordings.files).map(|k| format!(";*.{k}")).collect();
     let kinds = format!("Sound\0*.wav;*.mp3;*.m4a;*.aac;*.flac;*.wma{more}\0All files\0*.*\0\0");
-    let Some(p) = attach::open_dialog(crate::window_handle(a), "A recording of one person speaking", &kinds, false).into_iter().next() else { return };
-    open_file(a, p);
+    attach::ask(a, "A recording of one person speaking", &kinds, false, |a, mut files| open_file(a, files.remove(0)));
 }
 
 pub fn open_file(a: &mut App, p: std::path::PathBuf) {
