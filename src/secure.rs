@@ -484,6 +484,13 @@ mod tests {
 
     #[test]
     fn buffers_are_locked() {
+        // Linux lets a user lock 8 MB or so in all, which the tests beside this one take a part of: a process of its own
+        #[cfg(unix)]
+        if std::env::var_os("QWKCHAT_TEST_LOCKS").is_none() {
+            let me = std::env::current_exe().unwrap();
+            let o = std::process::Command::new(me).args(["--exact", "secure::tests::buffers_are_locked"]).env("QWKCHAT_TEST_LOCKS", "1").output().unwrap();
+            return assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
         // 64 buffers of 64 KiB: past the default working-set minimum, so the quota bump gets exercised
         let bufs: Vec<SecureBuf> = (0..64).map(|_| SecureBuf::with_capacity(64 * 1024)).collect();
         assert!(bufs.iter().all(|b| b.locked), "VirtualLock failed");
