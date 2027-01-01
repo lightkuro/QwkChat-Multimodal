@@ -7,7 +7,7 @@ use slint::{Model, ModelRc, SharedString, StyledText, VecModel};
 use crate::api::Role;
 use crate::markdown::{self, Inline, Kind};
 use crate::session::Message;
-use crate::{code, math, subagents, tools};
+use crate::{code, files, math, subagents, tools};
 use crate::{Block, LinkItem, MessageView, Row};
 
 /// Light or dark, and how large a pixel is (×100): for what's drawn or coloured here.
@@ -134,6 +134,9 @@ pub fn thinking_label(m: &Message, streaming: bool) -> String {
 pub fn tool_text(m: &Message) -> String {
     let first = if m.links.is_empty() { m.content.as_str().lines().next().unwrap_or("") } else { "" };
     // (the model's details: the reply that follows says what was asked for)
+    if files::is_tool(&m.tool_name) && !first.starts_with("That didn't work") {
+        return String::new(); // (the row of the call says what was looked at)
+    }
     if m.tool_name == tools::INFO && first.starts_with("Model:") { String::new() } else { first.to_string() }
 }
 
@@ -141,7 +144,8 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
     let user = m.role == Role::User;
     let tool = m.role == Role::Tool;
     let sub = subagents::is_one(m);
-    let app = tool && crate::addons::is_tool(&m.tool_name);
+    // (a search only while it waits to be allowed: then it's shown the way a change is)
+    let app = tool && (crate::addons::is_tool(&m.tool_name) || files::is_tool(&m.tool_name) || (m.made.is_some() && files::may_wait(&m.tool_name)));
     let run = !sub && m.made.is_some() && (m.tool_name == tools::RUN || app || m.aside.as_deref() == Some("Output"));
     if sub || run {
         let what = m.made.as_ref().map(|t| t.as_str()).unwrap_or("");
@@ -162,12 +166,14 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
             search: label.into(),
             text: code.into(),
             call: lang.into(),
-            blocks: ModelRc::new(VecModel::from(markdown::parse(m.content.as_str()).into_iter().enumerate().map(|(i, b)| block(i, b)).collect::<Vec<_>>())),
+            // (of a change to a file the line above says it all)
+            blocks: ModelRc::new(VecModel::from(if files::is_tool(&m.tool_name) { Vec::new() } else { markdown::parse(m.content.as_str()).into_iter().enumerate().map(|(i, b)| block(i, b)).collect::<Vec<_>>() })),
             thinking: m.reasoning.as_str().trim().into(),
             thinking_label: thinking_label(m, streaming).into(),
             thinking_open,
             streaming,
             note: m.note.clone().unwrap_or_default().into(),
+            undo: m.undo.is_some() && !streaming,
             aside: if run && !tool && !streaming { "not sent to the model".into() } else { SharedString::new() },
             ..Default::default()
         };
@@ -199,6 +205,8 @@ pub fn view(m: &Message, thinking_open: bool, streaming: bool) -> MessageView {
         links: ModelRc::new(VecModel::from(links)),
         images: ModelRc::new(VecModel::from(images)),
         media: ModelRc::default(),
+        files: ModelRc::new(VecModel::from(m.files.iter().map(|f| crate::PickItem { id: "".into(), name: f.name.as_str().into(), note: f.label().into() }).collect::<Vec<_>>())),
+        undo: false,
         text: if user { m.content.as_str().into() } else { SharedString::new() },
         blocks: ModelRc::new(VecModel::from(blocks)),
         thinking: m.reasoning.as_str().trim().into(),

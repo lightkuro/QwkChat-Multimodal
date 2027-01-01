@@ -1,6 +1,6 @@
 [package]
 name = "qwk-chat"
-version = "0.1.5"
+version = "0.1.7"
 edition = "2024"
 description = "QwkChat: a private chat window for the models running on this PC"
 license = "GPL-3.0-only"

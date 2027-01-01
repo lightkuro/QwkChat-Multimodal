@@ -58,7 +58,7 @@ fn ask_of(a: &App, g: &Agent) -> Option<Ask> {
     let model = if g.model.is_empty() { a.endpoint.preset.clone() } else { g.model.clone() };
     let mut ask = choices::ask_for(a, g, &model)?;
     ask.instructions = a.settings.lead(&ask.instructions);
-    ask.offer = Offer { small: a.settings.ext.small_tools, web: a.session.search && a.search == crate::SearchState::On, ..Offer::default() };
+    ask.offer = Offer { small: a.settings.ext.small_tools, web: a.session.search && a.search == crate::SearchState::On && !crate::files::web_asks(a), ..Offer::default() };
     ask.web = ask.offer.web.then(|| a.settings.clone());
     Some(ask)
 }
@@ -166,7 +166,7 @@ fn show(a: &mut App, row: usize, l: Look) {
 /// On a worker thread: do the task. Err: why there's no answer.
 fn work(ask: &Ask, task: &str, room: Option<swap::Room>, cancel: &Cancel, seen: &dyn Fn(Look)) -> Result<Look, String> {
     if let Some(room) = room {
-        swap::make_room(&room, &ask.model, &|| cancel.is_cancelled(), &|_| {});
+        swap::make_room(&room, &ask.model, "", &|| cancel.is_cancelled(), &|_| {});
     }
     let mut s = Session::new(Mode::Temporary);
     s.push_user(task);

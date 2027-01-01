@@ -191,6 +191,21 @@ pub fn ask(title: &str, filter: &str, multi: bool, done: impl FnOnce(&mut App, V
     });
 }
 
+/// The same for a folder.
+pub fn ask_dir(title: &str, done: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let d = rfd::FileDialog::new().set_title(title);
+    crate::seats::spawn(move || {
+        let dir = d.pick_folder();
+        ASKING.store(false, Ordering::SeqCst);
+        if let Some(p) = dir {
+            crate::later(move |a| done(a, p));
+        }
+    });
+}
+
 /// Save what was made where the user says.
 pub fn save(mime: &str, data: &SecureBuf, done: impl FnOnce(&mut App, PathBuf, std::io::Result<()>) + Send + 'static) {
     if ASKING.swap(true, Ordering::SeqCst) {

@@ -1,8 +1,8 @@
 //! Running code from the chat, and showing HTML pages from it. Both are off until they're turned on in Settings, as
 //! code can do harm: a model can be wrong, or be talked into something by a page it read.
 //!
-//! - Code runs in a throwaway Docker container by default: no network, nothing of this PC's files, limits on memory,
-//!   processor and time. "On this PC" runs it like any program you start, with your files in reach.
+//! - Code runs in a throwaway Docker container by default: no network, nothing of this PC's files (but the chat's
+//!   attached folders, to read only), limits on memory, processor and time. "On this PC" runs it like any program you start, with your files in reach.
 //! - Pages open in your browser from an address only this PC can reach, in a sandbox that keeps them away from
 //!   everything else there, and offline unless that's allowed.
 
@@ -29,11 +29,13 @@ pub struct How {
     pub image: String,
     pub net: bool,
     pub secs: u32,
+    /// the chat's folders: code in a container can read them, and nothing else of this PC's
+    pub dirs: Vec<crate::files::Dir>,
 }
 
 impl How {
     pub fn of(e: &Extensions) -> How {
-        How { on_pc: e.run_on_pc, image: if e.run_image.trim().is_empty() { IMAGE.into() } else { e.run_image.trim().into() }, net: e.run_net, secs: e.run_secs.clamp(5, 600) }
+        How { on_pc: e.run_on_pc, image: if e.run_image.trim().is_empty() { IMAGE.into() } else { e.run_image.trim().into() }, net: e.run_net, secs: e.run_secs.clamp(5, 600), dirs: Vec::new() }
     }
 }
 
@@ -68,7 +70,7 @@ pub fn fenced(t: &str) -> String {
 }
 
 fn docker(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("docker").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).output().map_err(|_| "Docker isn't installed. Settings › Extensions › Run code can run code on this PC instead.".to_string())
+    Command::new("docker").args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).output().map_err(|_| "Docker isn't installed. Settings › Tools › Run code can run code on this PC instead.".to_string())
 }
 
 /// Is everything there to run code in a container?
@@ -77,10 +79,10 @@ pub fn ready(how: &How) -> Result<(), String> {
         return Ok(());
     }
     if !docker(&["version", "--format", "{{.Server.Version}}"])?.status.success() {
-        return Err("Docker isn't running. Start it, or let code run on this PC (Settings › Extensions › Run code).".into());
+        return Err("Docker isn't running. Start it, or let code run on this PC (Settings › Tools › Run code).".into());
     }
     if !docker(&["image", "inspect", &how.image])?.status.success() {
-        return Err(format!("The container image {} isn't on this PC yet. Settings › Extensions › Run code has a button that gets it.", how.image));
+        return Err(format!("The container image {} isn't on this PC yet. Settings › Tools › Run code has a button that gets it.", how.image));
     }
     Ok(())
 }
@@ -103,21 +105,45 @@ fn in_box(how: &How, lang: &str, code: &str, cancel: &AtomicBool) -> Result<Ran,
     let program: &[&str] = match lang {
         "python" => &["python3", "-u", "-"],
         "shell" => &["sh", "-s"],
-        _ => return Err("the container has Python and sh. PowerShell and cmd only run on this PC (Settings › Extensions › Run code)".into()),
+        _ => return Err("the container has Python and sh. PowerShell and cmd only run on this PC (Settings › Tools › Run code)".into()),
     };
     ready(how)?;
     let mut id = [0u8; 6];
     let _ = getrandom::fill(&mut id);
     let name = format!("qwkchat-run-{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    // the attached folders, to read only; an empty file covers each that may hold passwords or keys
+    let (mut shared, mut unshared) = (Vec::new(), Vec::new());
+    let cover = std::env::temp_dir().join(format!("{name}-empty"));
+    for d in &how.dirs {
+        match crate::files::hidden(&d.path, cancel) {
+            Ok(l) => {
+                if !l.is_empty() {
+                    std::fs::write(&cover, b"").map_err(|e| e.to_string())?;
+                }
+                let place = format!("/folders/{}", crate::files::box_name(&d.label));
+                shared.push(crate::files::mount(&d.path, &place));
+                shared.extend(l.iter().map(|f| crate::files::mount(&cover, &format!("{place}/{f}"))));
+            }
+            Err(e) => unshared.push(format!("(The code couldn't see “{}”: {e}. The file tools still can.)", d.label)),
+        }
+    }
     let mut c = Command::new("docker");
     c.args(["run", "--rm", "-i", "--name", &name, "--pull", "never", "--read-only", "--tmpfs", "/tmp:rw,exec,size=128m,mode=1777", "-w", "/tmp", "-e", "HOME=/tmp"])
         .args(["--memory", "768m", "--memory-swap", "768m", "--cpus", "2", "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534"])
+        .args(shared.iter().flat_map(|m| ["--mount", m.as_str()]))
         .args(["--network", if how.net { "bridge" } else { "none" }, "--entrypoint", program[0], &how.image])
         .args(&program[1..]);
     let n = name.clone();
     // (stopping the docker command doesn't stop the container)
-    watch(c, Some(code), how.secs, cancel, move || {
+    let r = watch(c, Some(code), how.secs, cancel, move || {
         let _ = docker(&["kill", &n]);
+    });
+    let _ = std::fs::remove_file(&cover);
+    r.map(|mut r| {
+        for u in unshared {
+            r.out = format!("{}\n{u}", r.out.trim_end());
+        }
+        r
     })
 }
 
@@ -276,7 +302,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runs_and_stops_on_this_pc() {
-        let how = How { on_pc: true, image: String::new(), net: false, secs: 20 };
+        let how = How { on_pc: true, image: String::new(), net: false, secs: 20, dirs: Vec::new() };
         let no = AtomicBool::new(false);
         let r = run(&how, "shell", "echo a$((1+1)) ü; exit 3", &no).unwrap();
         assert!(r.out.starts_with("a2 ü") && r.code == Some(3), "{r:?}");
@@ -291,7 +317,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn runs_and_stops_on_this_pc() {
-        let how = How { on_pc: true, image: String::new(), net: false, secs: 20 };
+        let how = How { on_pc: true, image: String::new(), net: false, secs: 20, dirs: Vec::new() };
         let no = AtomicBool::new(false);
         let r = run(&how, "powershell", "Write-Output ('a' + 'b'); Write-Output 'ü'; exit 3", &no).unwrap();
         assert!(r.out.starts_with("ab") && r.code == Some(3), "{r:?}");

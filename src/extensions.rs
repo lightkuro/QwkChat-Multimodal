@@ -21,6 +21,7 @@ use zeroize::Zeroize;
 use crate::api::{Role, ToolCall};
 use crate::attach::{self, Picture};
 use crate::clip::Clip;
+use crate::files;
 use crate::plugins::{self, Plugin};
 use crate::secure::{SecureBuf, SecureText};
 use crate::server::{self, Kind, Server};
@@ -212,11 +213,14 @@ fn several(t: &str) -> bool {
 
 /// The tools the model gets with the next request.
 pub fn offer(a: &App) -> Offer {
-    if a.rounds >= crate::MAX_TOOL_ROUNDS || a.stage.is_on() {
+    let dirs = !a.session.dirs.is_empty();
+    // (looking through a folder takes more steps than a search does)
+    if a.rounds >= (if dirs { crate::MAX_FILE_ROUNDS } else { crate::MAX_TOOL_ROUNDS }) || a.stage.is_on() {
         return Offer::default();
     }
+    let looks_only = files::perm(a) == files::Perm::ReadOnly;
     let make = a.made < if wants_several(a) { MAX_MADE } else { 1 };
-    Offer { web: a.session.search && a.search == crate::SearchState::On, image: make && a.session.create && can_image(a), change: can_change(a), speech: make && knows_voice(a) && !crate::talk::spoken(a), small: a.settings.ext.small_tools, info: a.settings.ext.info_tool, sub: !crate::subagents::usable(a).is_empty(), run: a.settings.ext.run_code && a.settings.ext.run_tool && !a.run_denied, run_pc: a.settings.ext.run_on_pc, apps: crate::addons::offered(a) }
+    Offer { web: a.session.search && a.search == crate::SearchState::On && !a.web_denied, image: make && a.session.create && can_image(a), change: can_change(a), speech: make && knows_voice(a) && !crate::talk::spoken(a), small: a.settings.ext.small_tools, info: a.settings.ext.info_tool, sub: !crate::subagents::usable(a).is_empty(), run: a.settings.ext.run_code && a.settings.ext.run_tool && !a.run_denied && !looks_only, run_pc: a.settings.ext.run_on_pc, files: dirs, change_files: dirs && !looks_only && !a.files_denied, apps: crate::addons::offered(a) }
 }
 
 /// Does this chat's model know of the voice? Its own switch, or else its agent's.
@@ -295,7 +299,7 @@ fn tick(a: &mut App) {
 }
 
 /// Is the job that `cancel` belongs to still the one running (not stopped, and its chat still open)?
-fn mine(a: &App, cancel: &Arc<AtomicBool>) -> bool {
+pub fn mine(a: &App, cancel: &Arc<AtomicBool>) -> bool {
     a.job.as_ref().is_some_and(|j| Arc::ptr_eq(&j.cancel, cancel) && j.chat == a.session.id)
 }
 
@@ -384,7 +388,7 @@ fn finish(a: &mut App, cancel: &Arc<AtomicBool>, result: Result<Done, String>) {
                 tools::CLOCK | tools::INFO => "That couldn't be looked up",
                 tools::SUB => "The subagent couldn't do it",
                 tools::RUN => "The code wasn't run",
-                n if crate::addons::is_tool(n) => "That didn't work",
+                n if crate::addons::is_tool(n) || files::is_tool(n) => "That didn't work",
                 _ => "The search failed",
             };
             msg.content = SecureText::from_str(&format!("{what}: {e}"));
@@ -456,6 +460,7 @@ pub fn reset(a: &mut App) -> bool {
     crate::subagents::stop(a, None);
     a.errands.clear();
     ask_run(a, None);
+    a.file_wait = None;
     crate::runner::forget_page();
     crate::math::forget();
     stop_reading(a);
@@ -586,30 +591,11 @@ fn next_call(a: &mut App) {
         tools::WEB | tools::READ if !(a.session.search && a.search == crate::SearchState::On) => err(a, "web search is off in this chat".into()),
         tools::WEB | tools::READ => {
             let read = c.name == tools::READ;
-            let q = args[if read { "url" } else { "query" }].as_str().unwrap_or("").to_string();
-            if read && !page_given(a, &q) {
-                err(a, "only links the user gave, or that a search or another page brought, can be opened. Search for it first.".into());
-                return;
+            if files::web_asks(a) {
+                files::ask_web(a, row, &args, read, &cancel);
+            } else {
+                look_online(a, row, read, &args, cancel);
             }
-            say(&cancel, &if read { format!("Reading {q}…") } else { format!("Searching the web for “{q}”…") });
-            let part = args["part"].as_u64().unwrap_or(1) as usize;
-            let set = a.settings.clone();
-            crate::seats::spawn(move || {
-                let r = if read { search::read_page(&set, &q, part) } else { search::search(&set, &q) };
-                crate::later(move |a| {
-                    if !mine(a, &cancel) {
-                        return;
-                    }
-                    if r.as_ref().is_ok_and(|f| f.stand_in) && !search::standing_in() {
-                        crate::stood_in(a);
-                    }
-                    let r = r.map(|found| {
-                        a.session.messages[row].links = found.links;
-                        Done { text: found.text, images: Vec::new(), prompt: None }
-                    });
-                    finish(a, &cancel, r);
-                });
-            });
         }
         tools::SUB if !a.settings.ext.subagents => err(a, "subagents are turned off in Settings".into()),
         tools::SUB => match crate::subagents::call(a, row, &args, &cancel) {
@@ -625,9 +611,16 @@ fn next_call(a: &mut App) {
                 err(a, "it needs a language (python) and the code".into());
                 return;
             }
+            let e = &a.settings.ext;
+            let act = if e.run_on_pc { files::Act::CodeHere } else if e.run_net { files::Act::CodeOnline } else { files::Act::Code };
+            let rule = files::rule(files::perm(a), act);
+            if rule == files::Rule::No {
+                err(a, "this chat is read only. The user can change that under Permissions".into());
+                return;
+            }
             a.session.messages[row].made = Some(SecureText::from_str(&format!("{lang}\n{code}")));
             update_row(a, row);
-            if a.settings.ext.run_ask {
+            if rule == files::Rule::Ask {
                 say(&cancel, "Waiting for you to allow the code…");
                 ask_run(a, Some((row, cancel)));
                 let b = a.ui.global::<Bridge>();
@@ -636,6 +629,7 @@ fn next_call(a: &mut App) {
                 run_it(a, row, cancel);
             }
         }
+        n if files::is_tool(n) => files::call(a, row, n, &args, &cancel),
         tools::IMAGE | tools::SPEECH if a.made >= MAX_MADE => err(a, format!("at most {MAX_MADE} pictures and clips fit in one reply. Answer the user now")),
         // (several asked for at once, though the user wanted one)
         tools::IMAGE | tools::SPEECH if a.made > 0 && !wants_several(a) => err(a, "the user asked for one, and has it. Don't make another; answer them now".into()),
@@ -664,6 +658,33 @@ fn next_call(a: &mut App) {
         },
         other => crate::addons::call(a, row, other, &args, &cancel),
     }
+}
+
+/// Search the web, or open a page, for the call in row `row`.
+pub fn look_online(a: &mut App, row: usize, read: bool, args: &serde_json::Value, cancel: Arc<AtomicBool>) {
+    let q = args[if read { "url" } else { "query" }].as_str().unwrap_or("").to_string();
+    if read && !page_given(a, &q) {
+        return finish(a, &cancel, Err("only links the user gave, or that a search or another page brought, can be opened. Search for it first.".into()));
+    }
+    say(&cancel, &if read { format!("Reading {q}…") } else { format!("Searching the web for “{q}”…") });
+    let part = args["part"].as_u64().unwrap_or(1) as usize;
+    let set = a.settings.clone();
+    crate::seats::spawn(move || {
+        let r = if read { search::read_page(&set, &q, part) } else { search::search(&set, &q) };
+        crate::later(move |a| {
+            if !mine(a, &cancel) {
+                return;
+            }
+            if r.as_ref().is_ok_and(|f| f.stand_in) && !search::standing_in() {
+                crate::stood_in(a);
+            }
+            let r = r.map(|found| {
+                a.session.messages[row].links = found.links;
+                Done { text: found.text, images: Vec::new(), prompt: None }
+            });
+            finish(a, &cancel, r);
+        });
+    });
 }
 
 /// A subagent the model waits for is done.
@@ -720,8 +741,11 @@ pub fn allow_run(a: &mut App, yes: bool) {
     if !mine(a, &cancel) {
         return;
     }
-    if crate::addons::is_tool(&a.session.messages[row].tool_name) {
+    let name = a.session.messages[row].tool_name.as_str();
+    if crate::addons::is_tool(name) {
         crate::addons::answered(a, row, cancel, yes);
+    } else if files::may_wait(name) {
+        files::answered(a, row, cancel, yes);
     } else if yes {
         run_it(a, row, cancel);
     } else {
@@ -733,10 +757,12 @@ pub fn allow_run(a: &mut App, yes: bool) {
 /// Run the code of row `row` (its `made`: the language, then the program).
 fn run_it(a: &mut App, row: usize, cancel: Arc<AtomicBool>) {
     let Some(made) = a.session.messages[row].made.clone() else { return };
-    let how = crate::runner::How::of(&a.settings.ext);
+    let mut how = crate::runner::How::of(&a.settings.ext);
+    let dirs = a.session.dirs.clone();
     say(&cancel, "Running the code…");
     crate::seats::spawn(move || {
         let (lang, code) = made.as_str().split_once('\n').unwrap_or(("", ""));
+        how.dirs = files::roots(&dirs);
         let r = crate::runner::run(&how, lang, code, &cancel).map(|r| Done { text: SecureText::from_str(&r.text()), images: Vec::new(), prompt: None });
         crate::later(move |a| finish(a, &cancel, r));
     });
@@ -847,7 +873,11 @@ pub fn set_run(a: &mut App, key: &str, value: &str) {
     match key {
         "run" => e.run_code = on,
         "tool" => e.run_tool = on,
-        "ask" => e.run_ask = on,
+        "perm" => {
+            if let Some(p) = files::Perm::from_key(value) {
+                e.perm = p.kept();
+            }
+        }
         "pc" => e.run_on_pc = on,
         "net" => e.run_net = on,
         "image" => e.run_image = value.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "./:@-_".contains(*c)).take(200).collect(),
@@ -870,7 +900,7 @@ pub fn image_model(a: &App, ask: Option<&str>) -> Option<String> {
     let models = of_kind(a, "image");
     let agent = &a.agents.for_chat(&a.session.agent).image_model;
     let wants = [ask.unwrap_or(agent), &a.settings.ext.image_model];
-    wants.into_iter().find_map(|w| models.iter().find(|m| m.id == w)).or(models.first()).map(|m| m.id.clone())
+    wants.into_iter().find_map(|w| models.iter().find(|m| m.id == w)).or(models.iter().find(|m| m.on.is_empty())).or(models.first()).map(|m| m.id.clone())
 }
 
 /// The tray's workflow file for pictures (None: unknown, e.g. an older tray).
@@ -901,6 +931,10 @@ pub fn kinds(a: &App) -> (String, Vec<String>, Vec<String>) {
 /// The image model and workflow for this picture: one that draws for a new one, one that takes pictures for a change,
 /// whatever is picked in Settings. (`by_model`: the model named the workflow, and may have named the wrong one.)
 fn fitting(a: &App, model: &str, asked: Option<&str>, edit: bool, by_model: bool) -> Result<(String, Option<String>), String> {
+    // (only on the other PC: its name there says which workflow it is, and the ones here don't matter)
+    if a.models.iter().any(|m| m.id == model && m.kind == "image" && !m.on.is_empty()) {
+        return if edit { Err(NO_CHANGE.into()) } else { Ok((model.to_string(), None)) };
+    }
     let (usual, draw, change) = kinds(a);
     if draw.is_empty() && change.is_empty() {
         // (an image app without workflow files, or an older tray)
@@ -1100,14 +1134,16 @@ struct ImageWork {
 impl ImageWork {
     /// Make them one by one, handing each over as it comes. Returns the seeds.
     fn run(&self, cancel: &Arc<AtomicBool>, got: &dyn Fn(Picture)) -> Result<Vec<u64>, String> {
-        let gone = swap::make_room(&self.room, &self.model, &swap::flag(cancel), &|t| say(cancel, t));
-        crate::later(move |a| swap::gone(a, &gone));
+        let room = swap::make_room(&self.room, &self.model, self.ask.workflow.as_deref().unwrap_or(""), &swap::flag(cancel), &|t| say(cancel, t));
+        // "comfyui", or "comfyui on Laptop"
+        let with = format!("{}{}", self.model, room.place());
+        crate::later(move |a| swap::gone(a, &room.gone));
         let mut seeds = Vec::new();
         for k in 0..self.count {
             if cancel.load(Ordering::SeqCst) {
                 return Err("stopped".into());
             }
-            let what = if self.count > 1 { format!("Making picture {} of {} with {}…", k + 1, self.count, self.model) } else if self.inputs.is_empty() { format!("Making a picture with {}…", self.model) } else { format!("Changing the picture with {}…", self.model) };
+            let what = if self.count > 1 { format!("Making picture {} of {} with {}…", k + 1, self.count, with) } else if self.inputs.is_empty() { format!("Making a picture with {with}…") } else { format!("Changing the picture with {with}…") };
             say(cancel, &what);
             let mut id = [0u8; 12];
             let _ = getrandom::fill(&mut id);
@@ -1300,7 +1336,7 @@ pub fn voice_model(a: &App, ask: Option<&str>) -> Option<String> {
         return Some(m.id.clone());
     }
     let def = server::tray_default_voice();
-    voices.iter().find(|m| m.id == def).or(voices.first()).map(|m| m.id.clone())
+    voices.iter().find(|m| m.id == def).or(voices.iter().find(|m| m.on.is_empty())).or(voices.first()).map(|m| m.id.clone())
 }
 
 /// A reply's text as it should be spoken: paragraphs, headings and list items; code and tables are skipped.
@@ -1418,9 +1454,10 @@ impl SpeechWork {
 
     /// Speak what comes in, sentence by sentence in the same voice, handing each piece over as it's done.
     fn run(&self, parts: Receiver<Part>, cancel: &AtomicBool, say: &dyn Fn(&str), got: &dyn Fn(usize, SecureBuf)) -> Result<(), String> {
-        let gone = swap::make_room(&self.room, &self.model, &swap::flag(cancel), say);
-        crate::later(move |a| swap::gone(a, &gone));
-        say(&format!("Speaking with {}…", self.model));
+        let named = if let Who::Server(name) = &self.who { name.as_str() } else { "" };
+        let room = swap::make_room(&self.room, &self.model, named, &swap::flag(cancel), say);
+        say(&format!("Speaking with {}{}…", self.model, room.place()));
+        crate::later(move |a| swap::gone(a, &room.gone));
         let s = voices::Speech { port: self.room.port, model: &self.model, who: &self.who, delivery: &self.delivery };
         let like = voices::sample_for(&s, &self.designed, cancel, say)?;
         let mut first = true;
@@ -1819,7 +1856,7 @@ pub fn sync(a: &mut App) {
     b.set_sub_on(e.subagents);
     b.set_run_on(e.run_code);
     b.set_run_tool(e.run_tool);
-    b.set_run_asks(e.run_ask);
+    b.set_perm_new(e.perm.key().into());
     b.set_run_pc(e.run_on_pc);
     b.set_run_net(e.run_net);
     b.set_run_secs(e.run_secs.to_string().into());

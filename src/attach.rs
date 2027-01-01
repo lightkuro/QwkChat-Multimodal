@@ -176,6 +176,11 @@ pub fn base64_into(bytes: &[u8], out: &mut SecureBuf) {
 
 // ---- asking for files ------------------------------------------------------------------------------------------
 
+/// Is this a picture, by its name?
+pub fn is_picture(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Ask for a file (or several), then do `done` with what was chosen; nothing when it was cancelled. `filter`:
 /// name\0pattern\0…\0\0. On Windows the dialog is over when this returns; on Linux it goes on beside the window.
 pub fn ask(a: &mut crate::App, title: &str, filter: &str, multi: bool, done: impl FnOnce(&mut crate::App, Vec<PathBuf>) + Send + 'static) {
@@ -190,6 +195,47 @@ pub fn ask(a: &mut crate::App, title: &str, filter: &str, multi: bool, done: imp
         if !files.is_empty() {
             done(a, files);
         }
+    }
+}
+
+/// Ask for a folder, then do `done` with it; nothing when it was cancelled.
+pub fn ask_dir(a: &mut crate::App, title: &str, done: impl FnOnce(&mut crate::App, PathBuf) + Send + 'static) {
+    #[cfg(unix)]
+    {
+        let _ = a;
+        crate::linux::desktop::ask_dir(title, done);
+    }
+    #[cfg(windows)]
+    if let Some(p) = folder_dialog(crate::window_handle(a), title) {
+        done(a, p);
+    }
+}
+
+/// Windows' dialog for picking a folder. Kept out of Windows' recent places.
+#[cfg(windows)]
+fn folder_dialog(owner: Option<isize>, title: &str) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+    use windows::Win32::UI::Shell::{FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::core::HSTRING;
+    unsafe {
+        let ready = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let pick = || -> windows::core::Result<PathBuf> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT)?;
+            d.SetTitle(&HSTRING::from(title))?;
+            // (cancelling it is an error, too)
+            d.Show(owner.map(|h| HWND(h as *mut _)))?;
+            let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = PathBuf::from(name.to_string().unwrap_or_default());
+            CoTaskMemFree(Some(name.0 as *const _));
+            Ok(path)
+        };
+        let r = pick();
+        if ready {
+            CoUninitialize();
+        }
+        r.ok().filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -217,13 +263,16 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The Open dialog for pictures (several at once), and recordings and videos too (`media`: their patterns).
-pub fn pick_files(a: &mut crate::App, media: &str, done: impl FnOnce(&mut crate::App, Vec<PathBuf>) + Send + 'static) {
+/// The Open dialog for pictures (several at once), and text files, recordings and videos too (`text`: in a chat;
+/// `media`: the patterns of those the model takes).
+pub fn pick_files(a: &mut crate::App, media: &str, text: bool, done: impl FnOnce(&mut crate::App, Vec<PathBuf>) + Send + 'static) {
     const PICTURES: &str = "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp";
-    if media.is_empty() {
+    if !text {
         return ask(a, "Attach pictures", &format!("Pictures\0{PICTURES}\0All files\0*.*\0\0"), true, done);
     }
-    ask(a, "Attach files", &format!("Pictures, sound and video\0{PICTURES};{media}\0Pictures\0{PICTURES}\0Sound and video\0{media}\0All files\0*.*\0\0"), true, done)
+    // (text files have too many endings to list: what isn't one is told when it's read)
+    let media = if media.is_empty() { String::new() } else { format!("Sound and video\0{media}\0") };
+    ask(a, "Attach files", &format!("All files\0*.*\0Pictures\0{PICTURES}\0{media}\0"), true, done)
 }
 
 #[cfg(windows)]

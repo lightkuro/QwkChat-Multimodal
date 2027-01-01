@@ -229,7 +229,7 @@ fn act(seat: u32, ui: &ChatWindow, ask: &Value, safe: bool) -> Result<Value, Str
         "agent-delete" => b.invoke_delete_agent(),
         "run" => {
             if !b.get_run_on() {
-                return Err("Running code is off: Settings › Extensions › Run code.".into());
+                return Err("Running code is off: Settings › Tools › Run code.".into());
             }
             b.invoke_run_code(text("code").into(), text("lang").into());
         }
@@ -238,6 +238,7 @@ fn act(seat: u32, ui: &ChatWindow, ask: &Value, safe: bool) -> Result<Value, Str
                 b.invoke_allow_run(ask["yes"] == true);
             }
         }
+        "undo" => b.invoke_undo_change(ask["row"].as_i64().unwrap_or(-1) as i32),
         // the Pictures and Speech pages
         "make" => {
             b.set_pg_prompt(text("prompt").into());
@@ -499,6 +500,12 @@ fn chat(ui: &ChatWindow) -> Value {
     if b.get_thinking_cap_enabled() {
         l.push(typed("number", "thinking_cap", "Thinking limit", "In tokens", "no limit", &b.get_thinking_cap()));
     }
+    if b.get_run_on() || b.get_chat_dirs().row_count() > 0 {
+        l.push(choice("perm", "Permissions", "", few(&[("read", "Read only"), ("ask", "Ask"), ("auto", "Auto"), ("all", "Allow all")]), &b.get_perm()));
+    }
+    for (i, d) in b.get_chat_dirs().iter().enumerate() {
+        l.push(button(&format!("dir_drop:{i}"), &format!("Remove “{}”", d.name), "Take this folder out of the chat? Nothing in it is deleted."));
+    }
     section("", "", false, l)
 }
 
@@ -612,6 +619,7 @@ fn pages(ui: &ChatWindow) -> Vec<Value> {
     }
     l.push(switch("clock", "Clock and calculator", "Date, time and exact sums", b.get_ext_small_tools()));
     l.push(adv(switch("about_chat", "Chat self-info", "Lets the model see its own setup", b.get_ext_info_tool()), !b.get_ext_info_tool()));
+    l.push(choice("perm_new", "Permissions", "For code and attached folders, in new chats|Read only: looks, but changes and runs nothing. Ask: shows you each change and all code first. Auto: runs code in an offline container and changes files (you can undo it), and asks before it deletes, goes online or runs code on the PC.", few(&[("read", "Read only"), ("ask", "Ask"), ("auto", "Auto")]), &b.get_perm_new()));
     let routes = b.get_route_options().iter().map(|o| json!({"id": o.as_str(), "name": o.as_str()})).collect();
     let engines = b.get_engine_options().iter().map(|o| json!({"id": o.as_str(), "name": o.as_str()})).collect();
     let mut w = vec![choice("engine", "Search with", &format!("|{}", b.get_engine_note()), engines, &b.get_engine())];
@@ -633,9 +641,6 @@ fn pages(ui: &ChatWindow) -> Vec<Value> {
     } else if b.get_route() == "My VPN" {
         w.push(says(&if b.get_wireguard().is_empty() { "Choose the WireGuard file on the PC.".to_string() } else { format!("Uses {}", b.get_wireguard()) }));
     }
-    out.push(page("tools", "Tools", "globe", vec![section("Tool Use", "", false, l), section("Web search", "Sends only search words, never the chat", false, w)]));
-
-    // ---- extensions ----
     let mut run = vec![sure(switch("run", "Run code", "Adds a Run button to code|A model's code can be wrong, or a web page can have tricked the model. Read it first.", b.get_run_on()), if b.get_run_on() { "" } else { "Code from a model can be dangerous. Read it before you run it. Turn this on?" })];
     if b.get_run_on() {
         let mut place = choice("run_where", "Where", "", few(&[("off", "In a container"), ("on", "On this PC")]), if b.get_run_pc() { "on" } else { "off" });
@@ -652,11 +657,11 @@ fn pages(ui: &ChatWindow) -> Vec<Value> {
             run.push(adv(typed("text", "run_image", "Image", "", "docker.io/library/python:3-slim", &b.get_run_image()), false));
         }
         run.push(switch("run_tool", "Models may run code", "To test what they wrote|Never for guests.", b.get_run_tool()));
-        if b.get_run_tool() {
-            run.push(sure(switch("run_asks", "Ask before each run", "Shows you the code first", b.get_run_asks()), if b.get_run_asks() { "Then models run code without asking you. Go on?" } else { "" }));
-        }
         run.push(adv(choice("run_secs", "Time limit", "", few(&[("10", "10 seconds"), ("30", "30 seconds"), ("60", "1 minute"), ("300", "5 minutes")]), &b.get_run_secs()), false));
     }
+    out.push(page("tools", "Tools", "globe", vec![section("Tool Use", "", false, l), section("Web search", "Sends only search words, never the chat", false, w), section("Code", "", false, run)]));
+
+    // ---- extensions ----
     let mut more = vec![switch("subagents", "Subagents", "Models can give agents tasks", b.get_sub_on()), switch("html", "HTML preview", "Adds a Preview button on the PC", b.get_html_on())];
     if b.get_html_on() {
         more.push(adv(switch("html_net", "Previews go online", "Libraries, pictures, fonts", b.get_html_net()), b.get_html_net()));
@@ -693,7 +698,7 @@ fn pages(ui: &ChatWindow) -> Vec<Value> {
         }
     }
     plug.push(button("plugins_reload", "Reload", ""));
-    out.push(page("extensions", "Extensions", "plug", vec![section("", "", false, more), section("Run code", "", false, run), section("Plugins", "Programs that add commands, or tools for models", false, plug)]));
+    out.push(page("extensions", "Extensions", "plug", vec![section("", "", false, more), section("Plugins", "Programs that add commands, or tools for models", false, plug)]));
 
     out
 }
@@ -825,6 +830,7 @@ fn press_it(ui: &ChatWindow, key: &str) {
     let (what, id) = key.split_once(':').unwrap_or((key, ""));
     match what {
         "mf_drop" => b.invoke_drop_model_folder(id.into()),
+        "dir_drop" => b.invoke_remove_dir(id.parse().unwrap_or(-1)),
         "profile_gone" => b.invoke_remove_profile(id.into()),
         "profiles_reload" => b.invoke_reload_profiles(),
         "note_reset" => b.invoke_reset_note(b.get_note_part()),
@@ -951,7 +957,8 @@ fn set_it(ui: &ChatWindow, key: &str, item: &Value, value: &Value, safe: bool) -
         // extensions
         "subagents" | "run" | "html" => b.invoke_set_run(what.into(), word.into()),
         "run_net" | "run_tool" => b.invoke_set_run(what[4..].into(), word.into()),
-        "run_asks" => b.invoke_set_run("ask".into(), word.into()),
+        "perm_new" => b.invoke_set_run("perm".into(), v()),
+        "perm" => b.invoke_set_perm(v()),
         "run_where" => b.invoke_set_run("pc".into(), v()),
         "run_secs" | "run_image" => b.invoke_set_run(what[4..].into(), v()),
         "html_net" => b.invoke_set_run("html-net".into(), word.into()),

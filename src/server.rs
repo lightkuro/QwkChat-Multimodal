@@ -413,9 +413,19 @@ pub struct ModelInfo {
     pub policy: String,
     /// an image model that can start from pictures
     pub takes_images: bool,
+    /// the other PC's name (QwkTray's Multi-device), for a model only that one has
+    pub on: String,
+    /// … and for a voice or image model here that it would run now, so that nothing has to be unloaded for it
+    pub also_on: String,
 }
 
 impl ModelInfo {
+    /// The PC that would do this voice or image model's work, when that's the other one. (Chat models only there are
+    /// treated as they always were.)
+    pub fn there(&self) -> &str {
+        if self.kind == "text" { "" } else if self.on.is_empty() { &self.also_on } else { &self.on }
+    }
+
     pub fn kind_of(&self) -> Kind {
         if self.id.starts_with(LLAMA_PREFIX) { Kind::LlamaCpp } else { Kind::Strata }
     }
@@ -426,12 +436,29 @@ pub fn gateway_models(port: u16) -> Option<Vec<ModelInfo>> {
     match request(port, "GET", "/v1/models?all=1", None, Duration::from_millis(1500))? {
         (200, v) => {
             let mut models = models_from(&v);
+            // (a voice model only the other PC has comes with no note on its backend here)
+            *BACKENDS.lock().unwrap() = v["data"].as_array().into_iter().flatten().filter(|m| m["on"].is_string()).filter_map(|m| Some((m["id"].as_str()?.to_string(), m["backend"].as_str()?.to_string()))).collect();
             let settings = read_json(&launcher_dir().join("tray-settings.json")).unwrap_or(Value::Null);
             for m in models.iter_mut().filter(|m| m.kind == "text") {
                 offload_into(m, &settings, &|p| std::fs::metadata(p).map(|f| f.len()).unwrap_or(0));
             }
             Some(models)
         }
+        _ => None,
+    }
+}
+
+/// The other PC's name, when the tray would send this request there as things are now (`GET /x/plan`). `part`: an image
+/// model's workflow, or the voice. None: it runs here, or a tray that doesn't say.
+pub fn gateway_sends_to(port: u16, model: &str, kind: &str, part: &str) -> Option<String> {
+    let (name, voice) = match (kind, part) {
+        ("image", w) if !w.is_empty() && !model.contains(':') => (format!("{model}:{w}"), ""),
+        ("voice", v) => (model.to_string(), v),
+        _ => (model.to_string(), ""),
+    };
+    let more = if voice.is_empty() { String::new() } else { format!("&voice={}", url_word(voice)) };
+    match request(port, "GET", &format!("/x/plan?model={}{more}", url_word(&name)), None, Duration::from_secs(3))? {
+        (200, v) => v["on"].as_str().filter(|n| !n.is_empty() && v["can_load"] == true).map(str::to_string),
         _ => None,
     }
 }
@@ -501,6 +528,8 @@ fn models_from(v: &Value) -> Vec<ModelInfo> {
                 offload: false,
                 takes_images: m["takes_images"].as_bool().unwrap_or(false),
                 policy: m["policy"].as_str().unwrap_or("auto").to_string(),
+                on: m["on"].as_str().unwrap_or("").to_string(),
+                also_on: m["also_on"].as_str().unwrap_or("").to_string(),
                 id,
             })
         })
@@ -598,11 +627,15 @@ pub fn gateway_preview(port: u16, id: &str) -> Option<crate::secure::SecureBuf> 
     ask(port, &format!("GET /x/jobs/{}/preview HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{APP_HEADER}\r\n\r\n", url_word(id)), &[], Duration::from_secs(4), None).ok().filter(|b| b.len() > 16)
 }
 
+/// The backends of the voice models only the other PC has, as the tray last listed them.
+static BACKENDS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
 /// The backend a voice model runs on ("breeze", "audiocpp"), by the tray's own note on it; "" when it has none.
 pub fn voice_backend(id: &str) -> String {
     let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !id.contains("..");
     let v = if safe { read_json(&packs_dir().join(format!("{id}.json"))) } else { None };
-    v.and_then(|v| v["backend"].as_str().map(str::to_string)).unwrap_or_default()
+    let there = || BACKENDS.lock().unwrap().iter().find(|b| b.0 == id).map(|b| b.1.clone());
+    v.and_then(|v| v["backend"].as_str().map(str::to_string)).or_else(there).unwrap_or_default()
 }
 
 /// The program that runs speech recognition here, if the tray knows one (it's the same that runs some voices).
@@ -994,6 +1027,9 @@ mod tests {
         assert!(m[1].loaded && m[1].name == "gemma4-12b" && m[1].kind_of() == Kind::LlamaCpp);
         assert_eq!((m[2].name.as_str(), m[2].kind.as_str()), ("breeze", "voice"));
         assert!(models_from(&json!({"error": "x"})).is_empty());
+        // models of the other PC
+        let m = models_from(&json!({"data":[{"id":"breeze","kind":"voice","on":"Laptop"},{"id":"comfyui","kind":"image","also_on":"Laptop"},{"id":"llama:x","kind":"text","on":"Laptop"},{"id":"drama-3","kind":"voice"}]}));
+        assert_eq!(m.iter().map(ModelInfo::there).collect::<Vec<_>>(), ["Laptop", "Laptop", "", ""]);
 
         let d = details_from(&json!({"ctx": 32768, "vision": false,
             "template_flags": [{"name": "conversational_mode", "default": false}, {"name": "enable_thinking", "default": false},

@@ -78,7 +78,7 @@ function sentClip(m){const b=el("button","clip mine"),ic=el("i");if(m.sound){ic.
  b.append(ic,...m.pics.slice(0,3).map(id=>{const im=el("img");im.src=img(id);im.alt="";return im}),el("span",null,el("b",null,m.name),el("small",null,m.label)));return b}
 function row(r,i,last){
  const old=r.faded?" old":"";
- if(r.role==="user"){const d=el("div","u"+old,pics(r.images,"Your picture",i),...(r.media||[]).map(sentClip),r.text?el("div","bub",r.text):null);
+ if(r.role==="user"){const d=el("div","u"+old,pics(r.images,"Your picture",i),...(r.media||[]).map(sentClip),...(r.files||[]).map(f=>el("div","small",f.name+" · "+f.label)),r.text?el("div","bub",r.text):null);
   if(r.aside)d.append(el("div","small",r.aside+" · not sent to the model"));
   else if(!r.faded&&(r.text||(r.media||[]).length)&&!chat.streaming){const c=button(null,"Copy","copy",()=>copy(r.text,c));d.append(el("div","acts",c,button(null,"Edit and send again","edit",()=>edit(i,r.text))))}
   return d}
@@ -86,6 +86,7 @@ function row(r,i,last){
   const b=el("div","in");if(r.ask)d.querySelector("summary").lastChild.textContent=r.ask_title+"?";if(r.task)b.append(el("small",null,r.change?"Change":r.code?"Code":"Task"),el(r.code?"pre":"div",r.code?null:"thought",r.task));if(r.thinking)b.append(el("small",null,"Thinking"),el("div","thought",r.thinking));if(r.html)b.append(el("small",null,r.change?"Result":r.code?"Output":"Answer"),html(r.html));d.append(b);
   if(r.ask){const go=(t,yes,c)=>{const x=el("button",c,t);x.type="button";x.onclick=()=>{for(const y of x.parentNode.children)y.disabled=true;post("api/allow",{ask:r.ask,yes})};return x};b.append(el("div","ask",go("Allow",true,"yes"),go("Don't",false)))}
   if(!r.ask&&chat.run_ask===i&&isOwn){d.open=true;d.querySelector("summary").lastChild.textContent=(r.ask_title||"Run this code")+"?";const go=(t,yes,c)=>{const x=el("button",c,t);x.type="button";x.onclick=()=>{for(const y of x.parentNode.children)y.disabled=true;mine({do:"allow",row:i,yes})};return x};b.append(el("div","ask",go("Allow",true,"yes"),go("Don't",false)))}
+  if(r.undo&&isOwn){const x=el("button",null,"Undo");x.type="button";x.onclick=()=>{x.disabled=true;mine({do:"undo",row:i})};b.append(el("div","ask",x))}
   return r.note?el("div",null,d,el("div","warn",r.note)):d}
  if(r.role==="tool"){if(!r.links.length)return r.text?el("div","small"+old,r.text):null;
   return el("div","src"+old,el("span","small","Sources"),...r.links.map((l,k)=>{const a=el("a",null,(k+1)+". "+(l.title||l.url));const u=safeUrl(l.url);if(u){a.href=u;a.rel="noopener noreferrer";a.target="_blank"}return a}))}
@@ -244,8 +245,10 @@ function agentPage(){const ag=mineItem("chat_agent");if(!ag)return[];
  return[group(...ag.options.map(o=>{const on=o.id===ag.value,g=own.agents.find(g=>g.id===o.id),b=el("button","do"+(on?" on":""),el("span","l",o.name,g&&g.note?el("small",null,g.note):null),on?icon("check"):null);b.type="button";b.setAttribute("aria-pressed",on);b.onclick=async()=>{if(!on)await mine({do:"set",key:ag.key,value:o.id});home()};return el("div","two",b,g?button("tb2","Edit "+o.name,"edit",()=>editAgent(o.id)):null)})),
   group(goRow("New agent","plus",()=>editAgent("new"))),own.agents_note?el("p","small",own.agents_note):null]}
 // thinking, and the model's own switches
-function traySheet(){if(!chat)return[];if(chat.compose!=="chat")return pageOptions();const o=chat.thinking_options,cap=mineItem("thinking_cap"),sw=chat.switches.map(s=>toggle(s.label,"talk",s.help,s.on,on=>set({switch:s.key,on})));
+function traySheet(){if(!chat)return[];if(chat.compose!=="chat")return pageOptions();const o=chat.thinking_options,cap=mineItem("thinking_cap"),perm=mineItem("perm"),dirs=perm?own.chat.sections[0].items.filter(i=>/^dir_drop:/.test(i.key)):[],sw=chat.switches.map(s=>toggle(s.label,"talk",s.help,s.on,on=>set({switch:s.key,on})));
  return[el("h2","big","Thinking"),o.length>1?few(o.map(x=>({id:x,name:x})),chat.thinking,v=>set({thinking:v})):el("p","small","This model has no levels to choose from."),cap?group(setting(cap)):null,sw.length?head(chat.model_name||"This model"):null,group(...sw),
+  perm?el("h2",null,"Permissions",ask("Permissions","Read only: looks at files, but changes and runs nothing. Ask: asks before it runs code or changes a file. Auto: runs code in an offline container and changes files, and asks for the rest. Allow all: asks only for files that may hold passwords, until you leave this chat.")):null,perm?few(perm.options,perm.value,async v=>{if(v==="all"&&!await sure("The model can then run code, go online, and change or delete files without asking, until you leave this chat. Go on?","Allow all",true)){open(traySheet);return}mine({do:"set",key:"perm",value:v})}):null,
+  group(...dirs.map(setting)),
   noRoom.length?head("Also"):null,group(...noRoom.map(x=>x.open?(()=>{const b=el("button","do",icon(x.ic),el("span",null,x.name),icon("right"));b.type="button";b.onclick=()=>open(x.open);return b})():toggle(x.name,x.ic,x.help,x.on,x.fn)))]}
 // everything that sounds
 function audioSheet(){if(!chat)return[];const vo=mineItem("chat_voice"),vm=mineItem("chat_voice_model");

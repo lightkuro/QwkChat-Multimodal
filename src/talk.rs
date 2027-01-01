@@ -35,6 +35,9 @@ pub fn spoken(a: &App) -> bool {
 /// Can the voice model work while the chat's model stays loaded?
 fn side_by_side(a: &App) -> bool {
     let Some(voice) = extensions::voice_model(a, None) else { return false };
+    if a.models.iter().any(|m| m.id == voice && !m.there().is_empty()) {
+        return true; // (the other PC speaks)
+    }
     let chat = &a.endpoint.preset;
     let now: Vec<_> = a.models.iter().map(|m| crate::server::ModelInfo { loaded: m.id == *chat, policy: "auto".into(), ..m.clone() }).collect();
     let fits = a.models.iter().find(|m| m.id == voice).is_some_and(|m| !m.large && (a.gpu_gb <= 0.0 || m.vram_gb <= a.gpu_gb));

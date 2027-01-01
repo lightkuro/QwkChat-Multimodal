@@ -6,6 +6,9 @@
 //! the picture, so this window unloads its own models itself instead of sitting that time out. Models other apps
 //! loaded are left to the gateway.
 //!
+//! With another PC (QwkTray's Multi-device), the tray may have that one make the picture or speech so that the model here
+//! can stay. Before anything of ours goes, the tray is asked; a tray that doesn't say so has it made here.
+//!
 //! After a picture or speech the user asked for, the chat's model is loaded again once things are quiet. When the
 //! model itself asked, its reply goes on, and that request loads it.
 
@@ -39,10 +42,11 @@ pub struct Room {
 /// loaded already, or can't be loaded at all (then the gateway says why).
 pub fn must_go(models: &[ModelInfo], want: &str, fresh: &[String], gpu: f64) -> Vec<String> {
     let Some(w) = models.iter().find(|m| m.id == want) else { return Vec::new() };
-    if w.loaded || w.policy == "manual" {
+    if w.loaded || w.policy == "manual" || (w.kind != "text" && !w.on.is_empty()) {
         return Vec::new();
     }
-    let others: Vec<&ModelInfo> = models.iter().filter(|m| m.id != want && (m.loaded || fresh.contains(&m.id))).collect();
+    let elsewhere = |m: &ModelInfo| m.kind != "text" && !m.on.is_empty();
+    let others: Vec<&ModelInfo> = models.iter().filter(|m| m.id != want && !elsewhere(m) && (m.loaded || fresh.contains(&m.id))).collect();
     if w.large {
         return others.iter().map(|m| m.id.clone()).collect();
     }
@@ -98,6 +102,10 @@ pub fn fit(models: &[ModelInfo], text: &str, others: &[&str], gpu: f64, ram: Opt
     for m in &list {
         let what = match m.kind.as_str() { "image" => "Pictures", "voice" => "Speech", _ => "Chat" };
         let mut line = format!("{what}: {}", m.name);
+        if !m.there().is_empty() {
+            out.push(format!("{line} · on {}", m.there()));
+            continue;
+        }
         if m.vram_gb > 0.0 {
             line.push_str(&format!(" · {:.1} GB VRAM", m.vram_gb));
         }
@@ -121,6 +129,9 @@ pub fn fit(models: &[ModelInfo], text: &str, others: &[&str], gpu: f64, ram: Opt
     }
     let Some(chat) = chat else { return (kind, out) };
     for m in list.iter().filter(|m| m.id != chat.id) {
+        if !m.there().is_empty() {
+            continue; // (the card here has no part in it)
+        }
         // as if only the chat's model were loaded
         let now: Vec<ModelInfo> = models.iter().map(|x| ModelInfo { loaded: x.id == chat.id, policy: "auto".into(), ..x.clone() }).collect();
         let doing = if m.kind == "image" { "draws" } else { "speaks" };
@@ -153,6 +164,10 @@ pub fn page_need(models: &[ModelInfo], id: &str, fresh: &[String], gpu: f64, ram
     let m = models.iter().find(|m| m.id == id)?;
     let share = if gpu > 0.0 { format!(" ({:.0}%)", m.vram_gb / gpu * 100.0) } else { String::new() };
     let mut n = Need { model: m.name.clone(), ..Need::default() };
+    if !m.on.is_empty() && m.kind != "text" {
+        (n.kind, n.fit) = ("ok", format!("Runs on {}", m.on));
+        return Some(n);
+    }
     if m.vram_gb > 0.0 {
         n.vram = format!("{:.1} GB{share}", m.vram_gb);
     }
@@ -163,6 +178,8 @@ pub fn page_need(models: &[ModelInfo], id: &str, fresh: &[String], gpu: f64, ram
     let go: Vec<String> = must_go(models, id, fresh, gpu).iter().map(name).collect();
     (n.kind, n.fit) = if m.loaded {
         ("ok", "Loaded".into())
+    } else if !m.there().is_empty() {
+        ("ok", format!("{} makes it\nNothing unloads here", m.there()))
     } else if gpu > 0.0 && m.vram_gb > gpu + 0.5 {
         ("no", "Too big for this graphics card".into())
     } else if let Some(room) = ram.filter(|r| m.ram_gb > r + 1.0) {
@@ -177,9 +194,20 @@ pub fn page_need(models: &[ModelInfo], id: &str, fresh: &[String], gpu: f64, ram
 
 /// On a worker thread: unload our own models that are in the way of `want`. Returns every model in the way (the
 /// gateway unloads the rest).
-pub fn make_room(r: &Room, want: &str, cancel: &dyn Fn() -> bool, say: &dyn Fn(&str)) -> Vec<String> {
-    let Some(models) = server::gateway_models(r.port) else { return Vec::new() };
+pub fn make_room(r: &Room, want: &str, part: &str, cancel: &dyn Fn() -> bool, say: &dyn Fn(&str)) -> Cleared {
+    let Some(models) = server::gateway_models(r.port) else { return Cleared::default() };
     let go = must_go(&models, want, &r.fresh, r.gpu);
+    let w = models.iter().find(|m| m.id == want || Some(m.id.as_str()) == want.split(':').next());
+    if let Some(w) = w.filter(|w| w.kind != "text") {
+        // (one that only the other PC has never needs room here, also when that PC can't take it now: then the tray says why)
+        let only_there = !w.on.is_empty();
+        let on = if only_there || !go.is_empty() { server::gateway_sends_to(r.port, want, &w.kind, part) } else { None };
+        if let Some(on) = on.or(only_there.then(String::new)) {
+            #[cfg(any(debug_assertions, feature = "trace"))]
+            crate::trace_line(format!("[swap] {want} runs elsewhere ({on}): nothing unloads"));
+            return Cleared { gone: Vec::new(), on };
+        }
+    }
     for id in go.iter().filter(|id| r.mine.contains(id)) {
         // our own request on it has just ended: give the gateway a moment to notice. Busy after that means
         // another app is using it, and it keeps its turn.
@@ -197,7 +225,22 @@ pub fn make_room(r: &Room, want: &str, cancel: &dyn Fn() -> bool, say: &dyn Fn(&
             crate::trace_line(format!("[swap] unloaded {id} for {want}: {}", matches!(_r, server::Unload::Done | server::Unload::NotLoaded)));
         }
     }
-    go
+    Cleared { gone: go, on: String::new() }
+}
+
+/// What came of making room: the models in the way (gone, if they were ours), and the other PC that does it instead
+/// ("": it's done here).
+#[derive(Default)]
+pub struct Cleared {
+    pub gone: Vec<String>,
+    pub on: String,
+}
+
+impl Cleared {
+    /// " on Laptop", for saying where it's made.
+    pub fn place(&self) -> String {
+        if self.on.is_empty() { String::new() } else { format!(" on {}", self.on) }
+    }
 }
 
 /// Is everything in the way ours? (Bringing our model back is a convenience, not worth another app's model.)
@@ -264,7 +307,7 @@ fn bring_back(a: &mut App) {
         // another app may have taken the GPU meanwhile: then it keeps it, and the next message loads our model
         let free = server::gateway_models(room.port).is_some_and(|l| only_ours(&must_go(&l, &id, &room.fresh, room.gpu), &room.mine));
         if free {
-            make_room(&room, &id, &|| false, &|_| {});
+            make_room(&room, &id, "", &|| false, &|_| {});
         }
         let ok = free && server::gateway_load(room.port, &id);
         // Strata loads its model with the first request unless told to
@@ -290,7 +333,26 @@ mod tests {
     use super::*;
 
     fn m(id: &str, kind: &str, vram: f64, large: bool, loaded: bool) -> ModelInfo {
-        ModelInfo { id: id.into(), name: id.into(), kind: kind.into(), loaded, current: false, large, vram_gb: vram, ram_gb: 0.0, offload: false, takes_images: false, policy: "auto".into() }
+        ModelInfo { id: id.into(), name: id.into(), kind: kind.into(), loaded, current: false, large, vram_gb: vram, ram_gb: 0.0, offload: false, takes_images: false, policy: "auto".into(), on: String::new(), also_on: String::new() }
+    }
+
+    #[test]
+    fn the_other_pc_leaves_the_card_here_alone() {
+        let mut l = vec![m("big", "text", 11.0, true, true), m("breeze", "voice", 4.5, false, false), m("comfyui", "image", 8.0, true, false)];
+        assert_eq!((must_go(&l, "breeze", &[], 11.0), must_go(&l, "comfyui", &[], 11.0)), (vec!["big".to_string()], vec!["big".to_string()]));
+        // only there: nothing goes, and it takes no room here when it's loaded there
+        l[1].on = "Laptop".into();
+        assert!(must_go(&l, "breeze", &[], 11.0).is_empty());
+        assert_eq!(page_need(&l, "breeze", &[], 11.0, None).unwrap().fit, "Runs on Laptop");
+        l[1].loaded = true;
+        assert_eq!(must_go(&l, "comfyui", &[], 11.0), ["big"]);
+        // on both: the tray is asked first; the page and the agent's editor go by what it lists
+        l[2].also_on = "Laptop".into();
+        let n = page_need(&l, "comfyui", &[], 11.0, None).unwrap();
+        assert!(n.kind == "ok" && n.fit.starts_with("Laptop makes it"));
+        let (kind, lines) = fit(&l, "big", &["comfyui", "breeze"], 11.0, None);
+        assert!(kind == "ok" && lines.iter().any(|x| x == "Pictures: comfyui · on Laptop") && !lines.iter().any(|x| x.contains("unloads")), "{lines:?}");
+        assert_eq!(Cleared { on: "Laptop".into(), gone: vec![] }.place(), " on Laptop");
     }
 
     #[test]

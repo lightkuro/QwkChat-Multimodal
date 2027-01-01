@@ -33,6 +33,7 @@ mod crop;
 #[cfg(feature = "trace")]
 mod drive;
 mod extensions;
+mod files;
 mod find;
 mod folders;
 mod friends;
@@ -140,6 +141,8 @@ static ALLOC: secure::ZeroOnFree = secure::ZeroOnFree;
 /// Rounds of tool calls (searches, pages, pictures, speech…) in one reply before the model has to answer with what
 /// it has.
 const MAX_TOOL_ROUNDS: u32 = 8;
+/// … in a chat with a folder.
+const MAX_FILE_ROUNDS: u32 = 40;
 /// Warn (and offer Compact) when a chat fills this much of the model's context.
 const FULL_AT: f64 = 0.8;
 
@@ -207,6 +210,7 @@ struct Queued {
     text: SecureText,
     images: Vec<Picture>,
     media: Vec<media::Media>,
+    texts: Vec<files::TextFile>,
 }
 
 struct App {
@@ -242,6 +246,8 @@ struct App {
     rows: Rc<VecModel<MessageView>>,
     /// pictures waiting to go with the next message
     attachments: Vec<Picture>,
+    /// text files waiting to go with it
+    texts: Vec<files::TextFile>,
     /// recordings and videos in the message box, the one that's open for picking a part, and what was just said to be sent
     clips: Vec<media::Draft>,
     clip_open: Option<u64>,
@@ -365,6 +371,11 @@ struct App {
     run_wait: Option<(usize, Arc<AtomicBool>)>,
     /// you said no to its code: it isn't offered the tool again in this turn
     run_denied: bool,
+    /// a change to a file, or a look or search, that waits for a yes (with `run_wait`); and what was turned down in
+    /// this turn
+    file_wait: Option<(usize, files::Wait)>,
+    files_denied: bool,
+    web_denied: bool,
     /// the model loaded because something is being typed
     preload: Option<preload::Preload>,
     preload_timer: slint::Timer,
@@ -455,6 +466,7 @@ fn put_away(mut a: App) {
     a.agents.wipe();
     a.memory.wipe();
     a.attachments.clear();
+    a.texts.clear();
     media::clear(&mut a);
     a.vault = None;
     a.rows.set_vec(Vec::new());
@@ -719,6 +731,7 @@ fn build(seat: u32, ui: ChatWindow, mode: Mode, settings: Settings) -> App {
         open_thoughts: HashSet::new(),
         rows,
         attachments: Vec::new(),
+        texts: Vec::new(),
         clips: Vec::new(),
         clip_open: None,
         clip_ids: 0,
@@ -790,6 +803,9 @@ fn build(seat: u32, ui: ChatWindow, mode: Mode, settings: Settings) -> App {
         onward: 0,
         run_wait: None,
         run_denied: false,
+        file_wait: None,
+        files_denied: false,
+        web_denied: false,
         addons: Default::default(),
         preload: None,
         preload_timer: slint::Timer::default(),
@@ -891,8 +907,13 @@ fn wire(ui: &ChatWindow) {
             update_row(a, i);
         })
     });
-    // pictures
+    // pictures, files and folders
     b.on_attach(|| app(pick_pictures));
+    b.on_attach_folder(|| app(files::pick_dir));
+    b.on_remove_dir(|i| app(|a| files::remove_dir(a, i as usize)));
+    b.on_remove_file(|i| app(|a| files::remove_file(a, i.max(0) as usize)));
+    b.on_set_perm(|k| app(|a| files::set_perm(a, &k)));
+    b.on_undo_change(|i| app(|a| files::undo(a, i as usize)));
     b.on_remove_attachment(|i| {
         app(|a| {
             let i = i as usize;
@@ -1451,7 +1472,7 @@ fn refresh_status(a: &mut App) {
     b.set_status(status.into());
     b.set_model(label.as_str().into());
     let busy = busy(a);
-    b.set_can_clear(!a.session.is_empty() || busy || !a.attachments.is_empty() || !a.clips.is_empty() || pages::others_hold_something(a));
+    b.set_can_clear(!a.session.is_empty() || busy || !a.attachments.is_empty() || !a.clips.is_empty() || !a.texts.is_empty() || pages::others_hold_something(a));
     b.set_can_compact(!busy && a.session.can_compact());
     sync_context(a);
     if !busy && !a.flash.running() {
@@ -1553,8 +1574,11 @@ fn sync_composer(a: &mut App) {
     let thumbs: Vec<slint::Image> = a.attachments.iter().map(Picture::slint_thumb).collect();
     b.set_attachments(ModelRc::new(VecModel::from(thumbs)));
     let can = can_attach(a);
-    b.set_can_attach(can);
+    // (a chat takes text files and folders whatever its model reads)
+    b.set_can_attach(can || a.session.compose == Compose::Chat);
     media::sync(a);
+    files::sync(a);
+    let b = a.ui.global::<Bridge>();
     let (sees, hears) = (choices::reads_pictures(a), choices::hears(a));
     let tip: &str =
         if a.session.compose == Compose::Picture {
@@ -1579,6 +1603,17 @@ fn sync_composer(a: &mut App) {
     let tip = if can_drop() { tip.to_string() } else { tip.replace("You can also drop files here, or paste (Ctrl+V).", "You can also paste: copy files or a picture, then Ctrl+V here.") };
     b.set_attach_tip(tip.into());
     b.set_can_drop(can_drop());
+    b.set_attach_note(
+        match (sees != Some(false) || extensions::can_change(a), hears == Some(true)) {
+            (true, true) if media::video_on(a) => "Pictures, text, recordings and videos",
+            (true, true) => "Pictures, text and recordings",
+            (true, false) if media::video_on(a) => "Pictures, text and videos",
+            (true, false) => "Pictures and text",
+            (false, true) => "Text and recordings. No pictures with this model",
+            (false, false) => "Text. No pictures with this model",
+        }
+        .into(),
+    );
     b.set_search(a.session.search);
     b.set_search_state(match a.search {
         SearchState::Starting => "starting",
@@ -1692,6 +1727,10 @@ fn send(a: &mut App, text: &str) -> bool {
             flash(a, "Commands don't take recordings: remove them first");
             return false;
         }
+        if !a.texts.is_empty() {
+            flash(a, "Commands don't take text files: remove them first");
+            return false;
+        }
         if a.attachments.is_empty() || cmd == "speak" || (cmd == "image" && extensions::can_change(a)) {
             let typed = raw.trim_end().to_string();
             if matches!(a.ui.global::<Bridge>().get_banner().as_str(), "info" | "error" | "full") {
@@ -1731,7 +1770,7 @@ fn send(a: &mut App, text: &str) -> bool {
         }
         return if a.session.compose == Compose::Picture { extensions::picture_asked(a, text, text) } else { extensions::speech_asked(a, text, text) };
     }
-    if text.is_empty() && a.attachments.is_empty() && a.clips.is_empty() && a.speaking.is_empty() {
+    if text.is_empty() && a.attachments.is_empty() && a.clips.is_empty() && a.speaking.is_empty() && a.texts.is_empty() {
         return false;
     }
     if media::working(a) {
@@ -1777,12 +1816,14 @@ fn send(a: &mut App, text: &str) -> bool {
     let mut sent = media::take(a);
     sent.append(&mut a.speaking);
     a.session.messages[i].media = sent;
+    a.session.messages[i].files = std::mem::take(&mut a.texts);
     push_row(a, i);
     sync_composer(a);
     a.rounds = 0;
     a.made = 0;
     a.onward = 0;
     a.run_denied = false;
+    files::new_turn(a);
     addons::new_turn(a);
     if a.mode == Mode::Saved {
         save_current(a);
@@ -1803,10 +1844,10 @@ fn get_in_line(a: &mut App, text: &str) -> bool {
         flash(a, "A recording is still being read…");
         return false;
     }
-    if text.is_empty() && a.attachments.is_empty() && a.clips.is_empty() {
+    if text.is_empty() && a.attachments.is_empty() && a.clips.is_empty() && a.texts.is_empty() {
         return false;
     }
-    let q = Queued { id: seats::number(), text: SecureText::from_str(text), images: std::mem::take(&mut a.attachments), media: media::take(a) };
+    let q = Queued { id: seats::number(), text: SecureText::from_str(text), images: std::mem::take(&mut a.attachments), media: media::take(a), texts: std::mem::take(&mut a.texts) };
     a.queue.push(q);
     a.queue_waits = false;
     sync_queue(a);
@@ -1815,7 +1856,7 @@ fn get_in_line(a: &mut App, text: &str) -> bool {
 }
 
 fn sync_queue(a: &mut App) {
-    let l: Vec<QueueItem> = a.queue.iter().map(|q| QueueItem { id: q.id.to_string().into(), text: q.text.as_str().into(), more: (q.images.len() + q.media.len()) as i32 }).collect();
+    let l: Vec<QueueItem> = a.queue.iter().map(|q| QueueItem { id: q.id.to_string().into(), text: q.text.as_str().into(), more: (q.images.len() + q.media.len() + q.texts.len()) as i32 }).collect();
     let b = a.ui.global::<Bridge>();
     b.set_queue(ModelRc::new(VecModel::from(l)));
     b.set_queue_waits(a.queue_waits);
@@ -1840,16 +1881,19 @@ fn next_in_line(a: &mut App, went_well: bool) {
     // (what's in the box now stays there)
     let box_pictures = std::mem::replace(&mut a.attachments, q.images);
     let box_clips = std::mem::take(&mut a.clips);
+    let box_texts = std::mem::replace(&mut a.texts, q.texts);
     let said = std::mem::replace(&mut a.speaking, q.media);
     if send(a, q.text.as_str()) {
         a.queue_waits = false;
         a.attachments = box_pictures;
+        a.texts = box_texts;
         a.speaking = said;
     } else {
         // (it couldn't go: it keeps its place, and the banner says why)
         let images = std::mem::replace(&mut a.attachments, box_pictures);
         let media = std::mem::replace(&mut a.speaking, said);
-        a.queue.insert(0, Queued { images, media, ..q });
+        let texts = std::mem::replace(&mut a.texts, box_texts);
+        a.queue.insert(0, Queued { images, media, texts, id: q.id, text: q.text });
         a.queue_waits = true;
     }
     a.clips = box_clips;
@@ -1878,6 +1922,7 @@ fn queue_drop(a: &mut App, id: u64, back: bool) {
     let q = a.queue.remove(i);
     if back {
         a.attachments.extend(q.images);
+        a.texts.extend(q.texts);
         for m in &q.media {
             media::put(a, m);
         }
@@ -1922,6 +1967,7 @@ fn answer_again(a: &mut App, i: usize) {
     cut_from(a, q + 1);
     (a.rounds, a.made, a.onward) = (0, 0, 0);
     a.run_denied = false;
+    files::new_turn(a);
     addons::new_turn(a);
     start_stream(a, Purpose::Reply);
     let b = a.ui.global::<Bridge>();
@@ -1934,12 +1980,13 @@ fn edit_message(a: &mut App, i: usize) {
         return;
     }
     let Some(m) = a.session.messages.get(i) else { return };
-    let (text, images, clips) = (m.content.clone(), m.images.clone(), m.media.clone());
+    let (text, images, clips, texts) = (m.content.clone(), m.images.clone(), m.media.clone(), m.files.clone());
     if i >= a.session.context_start() {
         a.editing = Some(i);
         banner(a, "info", "Editing: sending this replaces the message and everything after it. Close this to keep them.");
     }
     a.attachments = images;
+    a.texts = texts;
     media::clear(a);
     for c in &clips {
         media::put(a, c);
@@ -2027,6 +2074,13 @@ fn start_stream(a: &mut App, purpose: Purpose) {
         }
         snapshot.system_prompt.push_str(&about);
     }
+    let about = if offer.files { files::note(a) } else { String::new() };
+    if !about.is_empty() {
+        if !snapshot.system_prompt.is_empty() {
+            snapshot.system_prompt.push_str("\n\n");
+        }
+        snapshot.system_prompt.push_str(&about);
+    }
     if purpose == Purpose::Reply {
         snapshot.system_prompt = a.settings.lead(&snapshot.system_prompt);
     }
@@ -2044,7 +2098,7 @@ fn start_stream(a: &mut App, purpose: Purpose) {
     crate::seats::spawn(move || {
         let result = {
             if let Some(room) = room {
-                swap::make_room(&room, &model, &|| cancel.is_cancelled(), &|_| {});
+                swap::make_room(&room, &model, "", &|| cancel.is_cancelled(), &|_| {});
             }
             let system = snapshot.system_text(offer);
             let mut req = snapshot.request(&model, dialect, &system, offer);
@@ -2375,8 +2429,8 @@ fn composer_edited(a: &mut App, text: &str) {
 
 /// Roughly how many tokens the next request carries (3.5 characters a token; a picture about 800).
 fn estimate_context(s: &Session) -> u64 {
-    let sys = s.system_text(tools::Offer { web: s.search, image: s.create, speech: s.create, small: true, info: true, ..Default::default() });
-    let chars: usize = sys.len() + s.in_context().iter().map(|m| if m.aside.is_some() { 0 } else { m.content.len() } + m.tool_calls.iter().map(|c| c.args.len() + 40).sum::<usize>() + 30).sum::<usize>();
+    let sys = s.system_text(tools::Offer { web: s.search, image: s.create, speech: s.create, small: true, info: true, files: !s.dirs.is_empty(), change_files: !s.dirs.is_empty(), ..Default::default() });
+    let chars: usize = sys.len() + s.in_context().iter().map(|m| if m.aside.is_some() { 0 } else { m.content.len() + m.files.iter().map(|f| f.text.len() + 40).sum::<usize>() } + m.tool_calls.iter().map(|c| c.args.len() + 40).sum::<usize>() + 30).sum::<usize>();
     let pictures: usize = s.in_context().iter().filter(|m| m.role == Role::User && m.aside.is_none()).map(|m| m.images.len()).sum();
     let media: u64 = s.in_context().iter().flat_map(|m| &m.media).map(media::Media::tokens).sum();
     (chars as f64 / 3.5) as u64 + pictures as u64 * 800 + media
@@ -2501,19 +2555,33 @@ fn compacted(a: &mut App, result: Result<StreamStats, ApiError>) {
 // ---- pictures ------------------------------------------------------------------------------------------------
 
 fn pick_pictures(a: &mut App) {
-    if !can_attach(a) {
+    let chat = a.session.compose == Compose::Chat;
+    if !chat && !can_attach(a) {
         banner(a, "error", &a.ui.global::<Bridge>().get_attach_tip());
         return;
     }
     let (sees, hears) = if a.session.compose == Compose::Chat { media::takes(a) } else { (true, false) };
     let video = sees && media::video_on(a);
     let media = if video || hears { media::patterns(video) } else { String::new() };
-    attach::pick_files(a, &media, attach_paths);
+    attach::pick_files(a, &media, chat, attach_paths);
 }
 
-/// Read and prepare pictures on a thread, then add them to the message box.
+/// Folders go to the chat, files (read and prepared on a thread) into the message box.
 fn attach_paths(a: &mut App, paths: Vec<PathBuf>) {
     if a.ui.global::<Bridge>().get_screen().as_str() != "chat" {
+        return;
+    }
+    let (dirs, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
+    if !dirs.is_empty() {
+        files::add_dirs(a, dirs);
+    }
+    // (on the pictures page everything is taken for a picture, and what isn't one is told)
+    let chat = a.session.compose == Compose::Chat;
+    let (texts, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| chat && !attach::is_picture(p) && !media::is_media(p));
+    if !texts.is_empty() {
+        files::add_files(a, texts);
+    }
+    if paths.is_empty() {
         return;
     }
     if !can_attach(a) {
@@ -2564,14 +2632,12 @@ fn paste(a: &mut App) -> bool {
     match attach::from_clipboard() {
         attach::Clip::Nothing => false,
         attach::Clip::Files(files) => {
-            let pics: Vec<PathBuf> = files
-                .into_iter()
-                .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&e.to_ascii_lowercase().as_str())) || media::is_media(p))
-                .collect();
-            if pics.is_empty() {
+            let chat = a.session.compose == Compose::Chat;
+            let files: Vec<PathBuf> = files.into_iter().filter(|p| chat || attach::is_picture(p)).collect();
+            if files.is_empty() {
                 return false;
             }
-            attach_paths(a, pics);
+            attach_paths(a, files);
             true
         }
         attach::Clip::Picture(r) => {
@@ -2628,6 +2694,7 @@ fn reset_chat(a: &mut App) {
     choices::sync_agents(a);
     sync_thinking(a);
     a.attachments.clear();
+    a.texts.clear();
     media::clear(a);
     a.open_thoughts.clear();
     rebuild_rows(a);
@@ -3108,6 +3175,7 @@ fn open_chat(a: &mut App, id: &str) {
             a.session.wipe();
             a.session = s;
             a.attachments.clear();
+            a.texts.clear();
             media::clear(a);
             theater::opened(a);
             show_session(a);
@@ -3202,6 +3270,7 @@ fn lock(a: &mut App) {
     folders::close_sheet(a);
     a.folders_shown.clear();
     a.attachments.clear();
+    a.texts.clear();
     media::clear(a);
     a.open_thoughts.clear();
     rebuild_rows(a);
@@ -3993,11 +4062,11 @@ fn publish_remote(a: &mut App) {
         let clip = m.clip.as_ref().filter(|_| !streaming && !m.is_reading()).map(|c| json!({"id": add("audio/wav", &c.wav), "label": c.label()}));
         let images: Vec<String> = m.images.iter().map(|p| add(p.mime, &p.data)).collect();
         let row = match m.role {
-            _ if subagents::is_one(m) || m.tool_name == tools::RUN || (m.made.is_some() && (m.aside.as_deref() == Some("Output") || addons::is_tool(&m.tool_name))) => {
+            _ if subagents::is_one(m) || m.tool_name == tools::RUN || (m.made.is_some() && (m.aside.as_deref() == Some("Output") || addons::is_tool(&m.tool_name) || files::may_wait(&m.tool_name))) => {
                 let v = ui::view(m, false, streaming);
-                json!({"role": "sub", "label": v.search.as_str(), "task": v.text.as_str(), "code": !subagents::is_one(m), "change": addons::is_tool(&m.tool_name), "ask": addons::phone_ask(a, i), "ask_title": a.ui.global::<Bridge>().get_run_ask_title().as_str(), "thinking": m.reasoning.as_str().trim(), "html": markdown::to_html(m.content.as_str()), "streaming": streaming, "note": m.note.clone().unwrap_or_default()})
+                json!({"role": "sub", "label": v.search.as_str(), "task": v.text.as_str(), "code": !subagents::is_one(m), "change": addons::is_tool(&m.tool_name) || files::is_tool(&m.tool_name), "undo": m.undo.is_some() && !streaming, "ask": addons::phone_ask(a, i), "ask_title": a.ui.global::<Bridge>().get_run_ask_title().as_str(), "thinking": m.reasoning.as_str().trim(), "html": markdown::to_html(m.content.as_str()), "streaming": streaming, "note": m.note.clone().unwrap_or_default()})
             }
-            Role::User => json!({"role": "user", "text": m.content.as_str(), "images": images, "media": m.media.iter().map(|x| json!({
+            Role::User => json!({"role": "user", "text": m.content.as_str(), "images": images, "files": m.files.iter().map(|x| json!({"name": x.name, "label": x.label()})).collect::<Vec<_>>(), "media": m.media.iter().map(|x| json!({
                 "name": x.title(), "label": x.label(), "video": !x.frames.is_empty(), "sound": x.sound.as_ref().map(|w| add("audio/wav", w)),
                 "pics": (0..x.frames.len().min(6)).map(|k| { let p = &x.frames[k * x.frames.len() / x.frames.len().min(6)].picture; add(p.mime, &p.data) }).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(), "aside": m.aside.clone().unwrap_or_default()}),
@@ -4103,7 +4172,7 @@ fn publish_remote(a: &mut App) {
         "banner": if matches!(b.get_banner().as_str(), "" | "delete") { String::new() } else { b.get_banner_text().to_string() },
         "folder_id": if a.session.folder == 0 { String::new() } else { format!("{:016x}", a.session.folder) },
         "folder": a.vault.as_ref().and_then(|v| v.folder(a.session.folder)).map(|f| f.name.as_str()).unwrap_or(""),
-        "queue": a.queue.iter().map(|q| json!({"id": q.id, "text": q.text.as_str(), "more": q.images.len() + q.media.len()})).collect::<Vec<_>>(),
+        "queue": a.queue.iter().map(|q| json!({"id": q.id, "text": q.text.as_str(), "more": q.images.len() + q.media.len() + q.texts.len()})).collect::<Vec<_>>(),
         "queue_waits": a.queue_waits,
         "run_ask": b.get_run_ask(),
         "preview": if b.get_has_preview() { a.preview_no } else { 0 },
@@ -4212,6 +4281,11 @@ mod snapshot {
         b.set_slash_items(ModelRc::default());
         b.set_slash_valid(false);
         b.set_slash_pick(0);
+        b.set_chat_dirs(ModelRc::default());
+        b.set_text_files(ModelRc::default());
+        b.set_perm("ask".into());
+        b.set_perm_new("ask".into());
+        b.set_attach_note("Pictures and text".into());
         ui.set_think_open(false);
         // models and agents, as through the gateway
         let pick = |id: &str, name: &str, note: &str| PickItem { id: id.into(), name: name.into(), note: note.into() };
@@ -4464,6 +4538,39 @@ mod snapshot {
                 b.set_context_text("47%".into()); b.set_context_used("15.5k".into()); b.set_context_max("33k".into());
                 b.set_context_level(0.47);
             }
+            // a folder and a text file, and the permissions in the menu
+            "perm-menu" | "perm-menu-all-light" => {
+                ui.set_think_open(true);
+                b.set_run_on(true);
+                b.set_run_tool(name == "perm-menu");
+                b.set_perm(if name == "perm-menu" { "auto" } else { "all" }.into());
+                b.set_chat_dirs(ModelRc::new(VecModel::from(vec![pick("", "Travel notes", "C:\\Users\\you\\Documents\\Travel notes"), pick("", "website", "D:\\website")])));
+                b.set_text_files(ModelRc::new(VecModel::from(vec![pick("", "packing list.md", "2 KB of text")])));
+            }
+            // what the model did with a folder: looked, asks to change a file, changed one
+            "folder-work" | "folder-work-light" => {
+                b.set_chat_dirs(ModelRc::new(VecModel::from(vec![pick("", "Travel notes", "C:\\Users\\you\\Documents\\Travel notes")])));
+                b.set_run_ask(3);
+                b.set_run_ask_title("Change Travel notes/packing list.md".into());
+                b.set_run_ask_note("You can undo it afterwards.".into());
+                let mut q = Message::new(Role::User, "Add a raincoat to the packing list, and fix the date in the plan.");
+                q.files.push(files::TextFile { name: "weather.txt".into(), text: SecureText::from_str("Rain on Tuesday.") });
+                let mut c = Message::new(Role::Assistant, "");
+                c.tool_calls.push(ToolCall { id: "c".into(), name: tools::OPEN.into(), args: SecureText::from_str("{\"path\":\"Travel notes/packing list.md\"}") });
+                let mut l = Message::new(Role::Tool, "Travel notes/packing list.md (3 lines):\n\n- socks");
+                l.tool_name = tools::OPEN.into();
+                let change = |text: &str, lines: &str| {
+                    let mut m = Message::new(Role::Tool, text);
+                    m.tool_name = tools::EDIT.into();
+                    m.made = Some(SecureText::from_str(&format!("diff\n{lines}")));
+                    m
+                };
+                let w = change("", "  - socks\n+ - raincoat\n  - camera");
+                let mut d = change("Changed Travel notes/plan.md.", "- Leave on 3 May\n+ Leave on 5 May");
+                d.undo = Some(files::Undo { path: "x".into(), before: None, mark: 0 });
+                let v: Vec<MessageView> = [(q, false, false), (c, false, false), (l, false, false), (w, false, true), (d, true, false)].iter().map(|(m, open, on)| ui::view(m, *open, *on)).collect();
+                b.set_messages(ModelRc::new(VecModel::from(v)));
+            }
             "think-menu" | "think-menu-custom-light" => {
                 ui.set_think_open(true);
                 b.set_thinking("High".into());
@@ -4622,7 +4729,7 @@ mod snapshot {
                 b.set_ext_voice(true);
                 b.set_ext_images(true);
                 b.set_before_on(true);
-                b.set_run_on(n == "extensions-code");
+                b.set_run_on(n == "tools-code");
                 let p = |id: &str, n: &str, note: &str| PickItem { id: id.into(), name: n.into(), note: note.into() };
                 b.set_note_parts(ModelRc::new(VecModel::from(vec![p("model:breeze", "breeze", ""), p("model:drama-3", "drama-3", "changed"), p("talk", "Every spoken chat", "")])));
                 b.set_note_part("model:drama-3".into());
@@ -4798,14 +4905,14 @@ mod snapshot {
             }
             "settings-code" => {
                 b.set_settings_open(true);
-                b.set_settings_tab("extensions".into());
+                b.set_settings_tab("tools".into());
                 b.set_sub_on(true);
                 b.set_run_on(true);
                 b.set_run_tool(true);
-                b.set_run_asks(true);
+                b.set_perm_new("ask".into());
                 b.set_html_on(true);
                 b.set_run_no_image(true);
-                b.set_run_state("The container image docker.io/library/python:3-slim isn't on this PC yet. Settings › Extensions › Run code has a button that gets it.".into());
+                b.set_run_state("The container image docker.io/library/python:3-slim isn't on this PC yet. Settings › Tools › Run code has a button that gets it.".into());
             }
             "settings-either" => {
                 b.set_settings_open(true);
@@ -5193,6 +5300,10 @@ mod snapshot {
             ("width-700-saved", false, "ready", "", false, 2, false, (700, 640)),
             ("width-860-saved", false, "ready", "", false, 2, false, (860, 640)),
             ("think-menu", false, "ready", "", false, 2, false, (780, 820)),
+            ("perm-menu", false, "ready", "", false, 2, false, (780, 820)),
+            ("perm-menu-all-light", true, "ready", "", false, 2, false, (440, 520)),
+            ("folder-work", false, "ready", "", false, 0, false, (780, 820)),
+            ("folder-work-light", true, "ready", "", false, 0, false, (440, 900)),
             ("think-menu-custom-light", true, "ready", "", false, 2, false, (440, 700)),
             ("settings-remote", false, "ready", "", false, 2, false, (780, 1000)),
             ("settings-basic", false, "ready", "", false, 2, false, (780, 900)),
@@ -5204,10 +5315,10 @@ mod snapshot {
             ("page-media", true, "ready", "", false, 2, false, (860, 700)),
             ("page-media+adv", false, "ready", "", false, 2, false, (860, 620)),
             ("page-media-low", true, "ready", "", false, 2, false, (860, 1250)),
-            ("page-extensions-code+adv", true, "ready", "", false, 2, false, (460, 1000)),
+            ("page-tools-code+adv", true, "ready", "", false, 2, false, (460, 1000)),
             ("page-tools", false, "ready", "", false, 2, false, (560, 620)),
             ("page-extensions", true, "ready", "", false, 2, false, (860, 700)),
-            ("page-extensions-code+adv", false, "ready", "", false, 2, false, (860, 900)),
+            ("page-tools-code+adv", false, "ready", "", false, 2, false, (860, 900)),
             ("page-remote", true, "ready", "", false, 2, false, (860, 700)),
             ("page-remote-connection+adv", false, "ready", "", false, 2, false, (860, 700)),
             ("page-vault", false, "ready", "", false, 2, false, (860, 620)),

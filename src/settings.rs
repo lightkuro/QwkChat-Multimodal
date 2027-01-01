@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::api::Sampling;
+use crate::files::Perm;
 
 use crate::secure::SecureText;
 use serde_json::{Value, json};
@@ -152,9 +153,10 @@ pub struct Extensions {
     pub subagents: bool,
     /// code blocks can be run (and pages shown): off until turned on
     pub run_code: bool,
-    /// the model may run code itself, and whether it has to ask each time
+    /// the model may run code itself
     pub run_tool: bool,
-    pub run_ask: bool,
+    /// what models may do in a new chat without asking, with code and attached folders
+    pub perm: crate::files::Perm,
     /// on this PC, instead of in a container; the container's image ("": the usual one), whether it may use the
     /// internet, and the time limit in seconds
     pub run_on_pc: bool,
@@ -175,7 +177,7 @@ pub struct Extensions {
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { images: true, image_model: String::new(), image_size: "1024x1024".into(), image_workflow: String::new(), edit_workflow: String::new(), voice: true, voice_model: String::new(), voice_name: String::new(), voice_style: String::new(), auto_read: false, model_tools: false, small_tools: true, info_tool: true, live_voice: true, hearing: String::new(), hearing_folder: String::new(), hearing_server: String::new(), barge_in: false, subagents: true, run_code: false, run_tool: false, run_ask: true, run_on_pc: false, run_image: String::new(), run_net: false, run_secs: 30, html: false, html_net: false, theater: false, video: false, talk_notes: BTreeMap::new(), plugins: BTreeMap::new() }
+        Self { images: true, image_model: String::new(), image_size: "1024x1024".into(), image_workflow: String::new(), edit_workflow: String::new(), voice: true, voice_model: String::new(), voice_name: String::new(), voice_style: String::new(), auto_read: false, model_tools: false, small_tools: true, info_tool: true, live_voice: true, hearing: String::new(), hearing_folder: String::new(), hearing_server: String::new(), barge_in: false, subagents: true, run_code: false, run_tool: false, perm: Perm::Ask, run_on_pc: false, run_image: String::new(), run_net: false, run_secs: 30, html: false, html_net: false, theater: false, video: false, talk_notes: BTreeMap::new(), plugins: BTreeMap::new() }
     }
 }
 
@@ -341,7 +343,8 @@ impl Settings {
             subagents: e["subagents"].as_bool().unwrap_or(true),
             run_code: e["run"]["on"].as_bool().unwrap_or(false),
             run_tool: e["run"]["model"].as_bool().unwrap_or(false),
-            run_ask: e["run"]["ask"].as_bool().unwrap_or(true),
+            // (before there were permissions, code could be let run without asking)
+            perm: e["run"]["permissions"].as_str().and_then(Perm::from_key).map(Perm::kept).unwrap_or(if e["run"]["ask"].as_bool() == Some(false) { Perm::Auto } else { Perm::Ask }),
             run_on_pc: e["run"]["where"].as_str() == Some("pc"),
             run_image: e["run"]["image"].as_str().unwrap_or("").to_string(),
             run_net: e["run"]["internet"].as_bool().unwrap_or(false),
@@ -412,7 +415,7 @@ impl Settings {
             "display": {"zoom": self.zoom, "theme": if self.theme.is_empty() { "windows" } else { &self.theme }, "chat_list": self.side, "advanced": self.advanced, "color": self.color, "font": self.font, "code_font": self.mono, "icon": self.icon},
             "extensions": {"pictures": e.images, "image_model": e.image_model, "image_size": e.image_size, "image_workflow": e.image_workflow, "edit_workflow": e.edit_workflow, "speech": e.voice,
                 "voice_model": e.voice_model, "voice_name": e.voice_name, "voice_style": e.voice_style, "model_tools": e.model_tools, "small_tools": e.small_tools, "info_tool": e.info_tool, "live_voice": e.live_voice,
-                "hearing": e.hearing, "hearing_folder": e.hearing_folder, "hearing_server": e.hearing_server, "barge_in": e.barge_in, "theater": e.theater, "video": e.video, "talk_notes": e.talk_notes, "subagents": e.subagents, "run": {"on": e.run_code, "model": e.run_tool, "ask": e.run_ask, "where": if e.run_on_pc { "pc" } else { "container" }, "image": e.run_image, "internet": e.run_net, "seconds": e.run_secs}, "html": {"on": e.html, "internet": e.html_net}, "auto_read": e.auto_read, "plugins": plugins},
+                "hearing": e.hearing, "hearing_folder": e.hearing_folder, "hearing_server": e.hearing_server, "barge_in": e.barge_in, "theater": e.theater, "video": e.video, "talk_notes": e.talk_notes, "subagents": e.subagents, "run": {"on": e.run_code, "model": e.run_tool, "permissions": e.perm.key(), "where": if e.run_on_pc { "pc" } else { "container" }, "image": e.run_image, "internet": e.run_net, "seconds": e.run_secs}, "html": {"on": e.html, "internet": e.html_net}, "auto_read": e.auto_read, "plugins": plugins},
             "models": {"pinned": self.pinned, "folders": self.model_folders.iter().map(|(n, ids)| json!({"name": n, "models": ids})).collect::<Vec<_>>(), "default": self.default_model, "use_gateway": self.use_gateway, "options": options, "before_each": {"on": self.before_on, "text": self.before}, "profiles_off": self.profiles_off, "preload": self.preload, "preload_seconds": self.preload_secs},
             "search": {"engine": self.engine.key(), "fallback": self.search_fallback, "address": self.searxng, "route": self.route.key(), "proxy": self.proxy, "wireguard": self.wireguard, "port": self.search_port},
             "remote": {"enabled": self.remote, "port": self.remote_port, "own_devices_only": self.remote_own_devices, "list_chats": self.remote_chats,
@@ -473,9 +476,12 @@ mod tests {
         assert_eq!((s.lead(&SecureText::new()).as_str(), Settings::default().lead(&SecureText::from_str("Be kind.")).as_str()), ("Answer in Dutch.", "Be kind."));
         assert_eq!(Settings::from_json(&s.to_json()), s);
         let mut s = s;
-        s.ext = Extensions { images: false, image_model: "comfyui:quick".into(), image_size: "768x1024".into(), image_workflow: "flux".into(), edit_workflow: "edit".into(), voice: true, voice_model: "drama-3".into(), voice_name: "narrator".into(), voice_style: "calm".into(), auto_read: true, model_tools: true, small_tools: false, info_tool: false, live_voice: false, hearing: "p.gguf".into(), hearing_folder: "d".into(), hearing_server: "s.exe".into(), barge_in: true, subagents: false, run_code: true, run_tool: true, run_ask: false, run_on_pc: true, run_image: "x".into(), run_net: true, run_secs: 90, html: true, html_net: true, theater: true, video: true, talk_notes: [("talk".to_string(), "Be brief.".to_string())].into(), plugins: [("wc".to_string(), Grant { on: true, private: false, hash: "ab".into(), who: "*".into() })].into() };
+        s.ext = Extensions { images: false, image_model: "comfyui:quick".into(), image_size: "768x1024".into(), image_workflow: "flux".into(), edit_workflow: "edit".into(), voice: true, voice_model: "drama-3".into(), voice_name: "narrator".into(), voice_style: "calm".into(), auto_read: true, model_tools: true, small_tools: false, info_tool: false, live_voice: false, hearing: "p.gguf".into(), hearing_folder: "d".into(), hearing_server: "s.exe".into(), barge_in: true, subagents: false, run_code: true, run_tool: true, perm: Perm::Auto, run_on_pc: true, run_image: "x".into(), run_net: true, run_secs: 90, html: true, html_net: true, theater: true, video: true, talk_notes: [("talk".to_string(), "Be brief.".to_string())].into(), plugins: [("wc".to_string(), Grant { on: true, private: false, hash: "ab".into(), who: "*".into() })].into() };
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&json!({"extensions": {"image_size": "big"}})).ext.image_size, "1024x1024");
+        // from before there were permissions; and "Allow all" can't be what new chats start with
+        let perm = |run: Value| Settings::from_json(&json!({"extensions": {"run": run}})).ext.perm;
+        assert_eq!([perm(json!({})), perm(json!({"ask": false})), perm(json!({"permissions": "read", "ask": false})), perm(json!({"permissions": "all"}))], [Perm::Ask, Perm::Auto, Perm::ReadOnly, Perm::Ask]);
         // a bad port falls back
         assert_eq!(Settings::from_json(&json!({"search": {"port": 80}})).search_port, 8888);
         assert_eq!((Route::from_key("My VPN"), Engine::from_key("Built-in"), Engine::from_key("?")), (Route::Vpn, Engine::BuiltIn, Engine::Docker));

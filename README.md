@@ -41,6 +41,20 @@ A folder can have a password of its own.
 
 <img src="docs/images/web-search.png" width="620" alt="A reply that used web search, with its sources">
 
+### Files and folders
+
+Attach pictures, text and code files, or a whole folder. A folder isn't sent along: the model lists, searches and reads what it needs, so it has to be one that can use tools. It can change files too, when the chat's permissions let it. They're in the menu under **Thinking**:
+
+| | Read only | Ask | Auto | Allow all |
+|---|---|---|---|---|
+| Read files in the folder | yes | yes | yes | yes |
+| Run code in a container, offline | no | asks | yes | yes |
+| Add or change files (with Undo) | no | asks | yes | yes |
+| Delete files (to the Recycle Bin) | no | asks | asks | yes |
+| Run code that can go online, or runs on this PC | no | asks | asks | yes |
+
+New chats start with Ask; Settings › Tools › Permissions changes that. Allow all ends when you leave the chat.
+
 ### Agents
 
 <img src="docs/images/agent.png" width="620" alt="The agent editor">
@@ -99,6 +113,8 @@ The program isn't code-signed, so Windows SmartScreen may warn you about a copy 
 - **Remote access opens QwkChat to your other devices.** It asks for a pairing code. If you turn the code off, anyone who can open the address gets a private chat with your models (never your own chats), which on a home network means anyone on that network. Plain http on a home network can also be read along, so choose the encrypted option there. It uses a certificate made on your PC, which browsers warn about: compare the fingerprint with the one in Settings before you type a code or the password of your saved chats.
 - **A device paired with the code, or in your own Tailscale account, counts as yours.** It can do nearly everything the window can: open, rename and delete saved chats, edit agents, and change settings, including running code and plugins. Locked folders ask for their password, which is never taken over plain http. Encryption and its password stay on the PC. For visitors, use guest mode instead of giving out the code. To hide your saved chats from the phone page, turn off Settings › Remote access › Saved chats on phone.
 - **Inviting friends online is off until you turn it on** (Settings › Remote access › Guests). It opens a public address through Tailscale Funnel, on a port of its own. Only someone with the invite link gets in, and only to a guest chat: that address has no way to sign in as you, see your chats or change settings. It closes after the time you pick and when QwkChat closes. Friends use your PC's models, and the replies are made on your PC, so send the link only to people you trust.
+- **An attached folder is open to the model** until you take it out of the chat. Its tools can't leave the folder, and files that usually hold passwords or keys (`.env`, for one) need your OK each time, whatever the permissions. That goes by their names, so look at what's in a folder before you attach it. The rules are fixed ones: the model isn't asked whether its own requests are safe. What it read can end up in its web searches, so after it looked into a folder each search and page needs your OK, unless you picked Allow all.
+- **Undo keeps what a file held before.** That copy is saved with the chat, and encrypted if your chats are.
 - **Plugins, and code run on "This PC", can do anything you can.** Both are off by default. Only use what you trust.
 
 QwkChat keeps its chats and settings in `%LOCALAPPDATA%\QwkChat`, on Linux in `~/.local/share/qwkchat`.

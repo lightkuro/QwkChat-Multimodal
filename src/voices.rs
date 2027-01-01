@@ -816,8 +816,8 @@ pub fn make_takes(a: &mut App, about: &str) {
     let status = |text: String| crate::later(move |a| a.ui.global::<Bridge>().set_vo_status(text.into()));
     status("Loading the voice model…".into());
     crate::seats::spawn(move || {
-        let gone = swap::make_room(&room, &model, &swap::flag(&cancel), &|t| status(t.to_string()));
-        crate::later(move |a| swap::gone(a, &gone));
+        let room_made = swap::make_room(&room, &model, "", &swap::flag(&cancel), &|t| status(t.to_string()));
+        crate::later(move |a| swap::gone(a, &room_made.gone));
         let mut seed = [0u8; 4];
         let _ = getrandom::fill(&mut seed);
         let seed = u32::from_le_bytes(seed) as u64 / 2;

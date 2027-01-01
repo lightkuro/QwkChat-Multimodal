@@ -7,6 +7,7 @@ use zeroize::Zeroize;
 
 use crate::api::{ChatMessage, ChatRequest, Dialect, Role, Thinking, ToolCall};
 use crate::attach::Picture;
+use crate::files::{Perm, TextFile, Undo};
 use crate::media::Media;
 use crate::clip::Clip;
 use crate::secure::SecureText;
@@ -88,6 +89,10 @@ pub struct Message {
     pub images: Vec<Picture>,
     /// recordings and videos sent with a user message
     pub media: Vec<Media>,
+    /// text files sent with a user message: the model gets them after its words
+    pub files: Vec<TextFile>,
+    /// how to undo the change to a file this row made
+    pub undo: Option<Undo>,
     /// the tool whose result this is ("" for searches in older chats)
     pub tool_name: String,
     /// speech made for the chat
@@ -120,6 +125,8 @@ impl Message {
             think_secs: None,
             images: Vec::new(),
             media: Vec::new(),
+            files: Vec::new(),
+            undo: None,
             tool_name: String::new(),
             clip: None,
             made: None,
@@ -176,6 +183,12 @@ impl Zeroize for Message {
         }
         self.images.clear();
         self.media.clear();
+        for f in self.files.iter_mut() {
+            f.name.zeroize();
+            f.text.zeroize();
+        }
+        self.files.clear();
+        self.undo = None;
         self.clip = None;
         self.made = None;
         for c in self.tool_calls.iter_mut() {
@@ -239,6 +252,9 @@ pub struct Session {
     pub knows_voice: Option<bool>,
     /// conversation mode: short replies, spoken aloud
     pub talk: bool,
+    /// the folders the model can look into, and what it may do without asking (None: as Settings says)
+    pub dirs: Vec<std::path::PathBuf>,
+    pub perm: Option<Perm>,
     /// this chat's own voice (a library id) and voice model ("" for each: the agent's, or Settings')
     pub voice: String,
     pub voice_model: String,
@@ -279,6 +295,8 @@ impl Session {
             create: false,
             knows_voice: None,
             talk: false,
+            dirs: Vec::new(),
+            perm: None,
             voice: String::new(),
             voice_model: String::new(),
             cast: Vec::new(),
@@ -331,17 +349,22 @@ impl Session {
         self.messages.push(Message::new(Role::User, text));
     }
 
-    /// A copy for a request: without the sounds and made pictures, which no request holds (they'd be copied for
-    /// nothing).
+    /// A copy for a request: without the sounds, made pictures and what files held before, which no request holds
+    /// (they'd be copied for nothing), and with the text files in the words they came with.
     pub fn for_request(&mut self) -> Session {
-        let kept: Vec<(Option<Clip>, Vec<Picture>)> = self
+        let kept: Vec<(Option<Clip>, Option<Undo>, Vec<Picture>)> = self
             .messages
             .iter_mut()
-            .map(|m| (m.clip.take(), if m.role != Role::User || m.aside.is_some() { std::mem::take(&mut m.images) } else { Vec::new() }))
+            .map(|m| (m.clip.take(), m.undo.take(), if m.role != Role::User || m.aside.is_some() { std::mem::take(&mut m.images) } else { Vec::new() }))
             .collect();
-        let copy = self.clone();
-        for (m, (clip, images)) in self.messages.iter_mut().zip(kept) {
+        let mut copy = self.clone();
+        for m in copy.messages.iter_mut().filter(|m| !m.files.is_empty()) {
+            let files = std::mem::take(&mut m.files);
+            crate::files::into_text(&mut m.content, &files);
+        }
+        for (m, (clip, undo, images)) in self.messages.iter_mut().zip(kept) {
             m.clip = clip;
+            m.undo = undo;
             if m.images.is_empty() {
                 m.images = images;
             }
@@ -410,6 +433,9 @@ impl Session {
         if let (true, Some(x)) = (line.is_empty(), self.messages.iter().find(|m| m.role == Role::User).and_then(|m| m.media.first())) {
             return x.title().to_string();
         }
+        if let (true, Some(f)) = (line.is_empty(), self.messages.iter().find(|m| m.role == Role::User).and_then(|m| m.files.first())) {
+            return f.name.clone();
+        }
         if line.is_empty() {
             return if self.compactions.is_empty() { "New chat".into() } else { "Compacted chat".into() };
         }
@@ -425,6 +451,8 @@ impl Session {
         self.messages.shrink_to_fit();
         self.system_prompt.zeroize();
         self.name.zeroize();
+        self.dirs.clear();
+        self.perm = None;
         for c in self.compactions.iter_mut() {
             c.summary.zeroize();
         }
@@ -497,6 +525,19 @@ mod tests {
         assert_eq!(s.context_start(), 7);
         s.wipe();
         assert!(s.is_empty() && s.system_prompt.is_empty());
+    }
+
+    #[test]
+    fn text_files_go_with_the_words() {
+        let mut s = Session::new(Mode::Temporary);
+        s.push_user("");
+        s.messages[0].files.push(TextFile { name: "plan.md".into(), text: SecureText::from_str("buy milk") });
+        s.messages[0].undo = Some(Undo { path: "x".into(), before: None, mark: 1 });
+        assert_eq!(s.title(), "plan.md");
+        let c = s.for_request();
+        assert_eq!(c.messages[0].content.as_str(), "The file “plan.md”:\n\n```text\nbuy milk\n```");
+        assert!(c.messages[0].files.is_empty() && c.messages[0].undo.is_none());
+        assert!(s.messages[0].content.is_empty() && s.messages[0].files.len() == 1 && s.messages[0].undo.is_some(), "the chat keeps its own");
     }
 
     #[test]

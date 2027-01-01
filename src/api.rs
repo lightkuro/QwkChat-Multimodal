@@ -155,7 +155,11 @@ pub fn text_tool_calls(content: &str, offered: &dyn Fn(&str) -> bool) -> Option<
             let args = if let Some(s) = args.as_str() { serde_json::from_str(s).unwrap_or_default() } else { args.clone() };
             (v["name"].as_str().unwrap_or("").to_string(), args)
         };
-        if offered(&name) && args.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|t| !t.trim().is_empty()))) {
+        // (some tools need nothing said)
+        let bare = matches!(name.as_str(), crate::tools::LIST | crate::tools::CLOCK | crate::tools::INFO) && args.as_object().is_none_or(|o| o.is_empty());
+        if bare && offered(&name) {
+            calls.push((name, serde_json::json!({})));
+        } else if offered(&name) && args.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|t| !t.trim().is_empty()))) {
             calls.push((name, args));
         }
     }
@@ -839,6 +843,11 @@ mod tests {
         assert_eq!(text_tool_calls(img, &web), None);
         assert_eq!(text_tool_calls("<tool_call>{\"name\":\"other\",\"arguments\":{}}</tool_call>", &web), None);
         assert_eq!(text_tool_calls("plain answer", &web), None);
+        // a tool that needs nothing said
+        let l = |n: &str| n == "list_files";
+        for bare in ["{\"name\":\"list_files\",\"arguments\":{}}", "{\"name\":\"list_files\"}", "<function=list_files></function>"] {
+            assert_eq!(text_tool_calls(&format!("<tool_call>{bare}</tool_call>"), &l), Some((0, vec![("list_files".to_string(), serde_json::json!({}))])), "{bare}");
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn start(a: &mut App) {
     crate::refresh_status(a);
     crate::seats::spawn(move || {
         if let Some(room) = room {
-            swap::make_room(&room, &model, &|| false, &|_| {});
+            swap::make_room(&room, &model, "", &|| false, &|_| {});
         }
         let _ok = server::gateway_load(port, &model);
         #[cfg(any(debug_assertions, feature = "trace"))]

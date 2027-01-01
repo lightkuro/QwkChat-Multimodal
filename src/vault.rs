@@ -1455,6 +1455,13 @@ pub fn chat_json(s: &Session) -> SecureBuf {
     if s.talk {
         b.extend(b",\"talk\":true");
     }
+    if let Some(p) = s.perm {
+        b.extend(format!(",\"permissions\":\"{}\"", p.kept().key()).as_bytes());
+    }
+    if !s.dirs.is_empty() {
+        b.extend(b",\"dirs\":");
+        let _ = serde_json::to_writer(&mut b, &s.dirs.iter().map(|d| d.to_string_lossy()).collect::<Vec<_>>());
+    }
     for (key, id) in [("voice", &s.voice), ("voice_model", &s.voice_model)] {
         if !id.is_empty() {
             b.extend(format!(",\"{key}\":").as_bytes());
@@ -1576,6 +1583,27 @@ pub fn chat_json(s: &Session) -> SecureBuf {
             }
             b.push(b']');
         }
+        if !m.files.is_empty() {
+            b.extend(b",\"files\":[");
+            for (j, x) in m.files.iter().enumerate() {
+                b.extend(if j > 0 { b",{\"name\":" } else { b"{\"name\":".as_slice() });
+                json_str(&mut b, &x.name);
+                b.extend(b",\"text\":");
+                json_str(&mut b, x.text.as_str());
+                b.push(b'}');
+            }
+            b.push(b']');
+        }
+        if let Some(u) = &m.undo {
+            b.extend(format!(",\"undo\":{{\"mark\":\"{:016x}\",\"path\":", u.mark).as_bytes());
+            json_str(&mut b, &u.path.to_string_lossy());
+            if let Some(x) = &u.before {
+                b.extend(b",\"before\":\"");
+                attach::base64_into(x.as_bytes(), &mut b);
+                b.push(b'"');
+            }
+            b.push(b'}');
+        }
         if !m.tool_calls.is_empty() {
             b.extend(b",\"tool_calls\":[");
             for (j, c) in m.tool_calls.iter().enumerate() {
@@ -1630,6 +1658,8 @@ pub fn chat_from_json(bytes: &[u8]) -> Result<Session, VaultError> {
     s.create = v["create"].as_bool().unwrap_or(false);
     s.knows_voice = v["knows_voice"].as_bool();
     s.talk = v["talk"].as_bool().unwrap_or(false);
+    s.perm = v["permissions"].as_str().and_then(crate::files::Perm::from_key).map(crate::files::Perm::kept);
+    s.dirs = v["dirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str()).map(PathBuf::from).collect();
     s.voice = v["voice"].as_str().unwrap_or("").to_string();
     s.voice_model = v["voice_model"].as_str().unwrap_or("").to_string();
     let t = |x: &Value| x.as_str().unwrap_or("").to_string();
@@ -1710,6 +1740,21 @@ pub fn chat_from_json(bytes: &[u8]) -> Result<Session, VaultError> {
         }
         for c in m["tool_calls"].as_array().into_iter().flatten() {
             msg.tool_calls.push(ToolCall { id: c["id"].as_str().unwrap_or("").into(), name: c["name"].as_str().unwrap_or("").into(), args: text(&c["args"]) });
+        }
+        for x in m["files"].as_array().into_iter().flatten() {
+            msg.files.push(crate::files::TextFile { name: x["name"].as_str().unwrap_or("").to_string(), text: text(&x["text"]) });
+        }
+        let u = &m["undo"];
+        if let (Some(path), Some(mark)) = (u["path"].as_str(), u["mark"].as_str().and_then(|x| u64::from_str_radix(x, 16).ok())) {
+            let before = u["before"].is_string().then(|| unb64(&u["before"]).ok()).flatten().map(|b| {
+                let mut k = SecureBuf::with_capacity(b.len());
+                k.extend(&b);
+                k
+            });
+            // (a copy that can't be read isn't "there was no file": then it can't be undone)
+            if before.is_some() || !u["before"].is_string() {
+                msg.undo = Some(crate::files::Undo { path: path.into(), before, mark });
+            }
         }
         msg.tool_call_id = m["tool_call_id"].as_str().map(str::to_string);
         msg.speaker = m["speaker"].as_str().map(|n| (m["by"].as_str().unwrap_or("").to_string(), n.to_string()));
@@ -1820,6 +1865,10 @@ mod tests {
         s.messages.push(t);
         s.create = true;
         s.knows_voice = Some(false);
+        s.perm = Some(crate::files::Perm::All);
+        s.dirs = vec!["/work/my notes".into()];
+        s.messages[0].files = vec![crate::files::TextFile { name: "a \"b\".md".into(), text: SecureText::from_str("secret-canary-file") }];
+        s.messages[2].undo = Some(crate::files::Undo { path: "/work/my notes/x.md".into(), before: Some({ let mut k = SecureBuf::with_capacity(4); k.extend(b"old\n"); k }), mark: 0x12 });
         s.compose = Compose::Picture;
         s.thinking = Thinking { effort: Effort::High, budget_tokens: Some(500) };
         s.search = true;
@@ -1863,6 +1912,11 @@ mod tests {
             assert_eq!(back.messages[0].images[0].data.as_bytes(), s.messages[0].images[0].data.as_bytes());
             assert_eq!(back.messages[1].call_subject().as_deref(), Some("q"));
             assert_eq!(back.messages[2].made.as_ref().unwrap().as_str(), "/image secret-canary-prompt");
+            // ("Allow all" ends with the chat being closed)
+            assert_eq!((back.perm, back.dirs.as_slice()), (Some(crate::files::Perm::Ask), s.dirs.as_slice()));
+            assert_eq!((back.messages[0].files[0].name.as_str(), back.messages[0].files[0].text.as_str()), ("a \"b\".md", "secret-canary-file"));
+            let u = back.messages[2].undo.as_ref().unwrap();
+            assert_eq!((u.path.as_path(), u.before.as_ref().unwrap().as_bytes(), u.mark), (std::path::Path::new("/work/my notes/x.md"), b"old\n".as_slice(), 0x12));
             assert_eq!(back.messages[2].clip.as_ref().unwrap().wav.as_bytes(), s.messages[2].clip.as_ref().unwrap().wav.as_bytes());
             assert!(back.create && back.compose == Compose::Picture);
             assert_eq!(back.messages[2].links[0].url, "https://x.example");

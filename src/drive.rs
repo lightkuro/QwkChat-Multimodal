@@ -66,6 +66,20 @@ pub fn start(a: &mut App) {
                 "guest-agent" => b.invoke_guest_may(true, two().0.into(), two().1 == "on"),
                 "code-mode" => b.invoke_set_code_mode(arg.into()),
                 "run" => b.invoke_set_run(two().0.into(), two().1.into()),
+                // (without the dialogs: a path, as if it was dropped on the window)
+                "drop" => crate::app(|a| crate::attach_paths(a, vec![arg.into()])),
+                "perm" => b.invoke_set_perm(arg.into()),
+                "undo" => b.invoke_undo_change(arg.parse().unwrap_or(-1)),
+                "remove-dir" => b.invoke_remove_dir(arg.parse().unwrap_or(-1)),
+                "files" => {
+                    let l = |m: slint::ModelRc<crate::PickItem>| m.iter().map(|p| p.name.to_string()).collect::<Vec<_>>();
+                    let v = serde_json::json!({
+                        "dirs": l(b.get_chat_dirs()), "texts": l(b.get_text_files()), "perm": b.get_perm().as_str(), "perm_new": b.get_perm_new().as_str(),
+                        "ask": b.get_run_ask(), "ask_title": b.get_run_ask_title().as_str(), "ask_note": b.get_run_ask_note().as_str(), "banner": b.get_banner_text().as_str(),
+                        "rows": b.get_messages().iter().map(|m| serde_json::json!({"kind": m.kind.as_str(), "search": m.search.as_str(), "text": m.text.as_str(), "undo": m.undo, "note": m.note.as_str(), "files": m.files.iter().map(|f| f.name.to_string()).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+                    });
+                    let _ = std::fs::write(arg, v.to_string());
+                }
                 "run-code" => b.invoke_run_code(two().1.replace("\\n", "\n").into(), two().0.into()),
                 "addon-who" => b.invoke_set_addon_who(two().0.into(), two().1.into()),
                 "addon-agent" => b.invoke_make_addon_agent(arg.into()),
